@@ -1203,7 +1203,11 @@ def test_wsgi_middleware_reraises_exc_info_after_commit(wsgi_server, commit):
     )
     with pytest.raises(ValueError) as raised:
         handler.finish_response()
-    assert raised.value is error
+    if commit == "empty_yield" and sys.version_info < (3, 11):
+        # CPython <3.11 wsgiref re-raises exc_info[0](exc_info[1]) after commit.
+        assert raised.value.args == (error,)
+    else:
+        assert raised.value is error
     assert handler.headers_sent
     assert responses[0].status_code == 200
     assert output.getvalue().startswith(b"HTTP/1.0 200 OK\r\n")
