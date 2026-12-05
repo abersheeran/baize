@@ -128,6 +128,122 @@ if __name__ == "__main__":
     uvicorn.run(application, interface="asgi3", port=8000)
 ```
 
+## Middleware
+
+Unlike `decorator` (which wraps view functions taking a `Request`), `middleware` wraps a WSGI or ASGI callable, such as a `Router` or a `@request_response` endpoint (placed above `@request_response`). Inside a middleware, `request` is a `NextRequest` (a mutable mapping over WSGI `environ` / ASGI `scope` whose body cannot be read directly so it remains available downstream), and `next_call(request)` invokes the wrapped callable and returns a `NextResponse`. You can also return any `Response` directly without calling `next_call` to short-circuit the request.
+
+Current limitations to keep in mind:
+
+- **WSGI**: expects the wrapped callable to return a non-empty iterator (such as a generator); reusable iterables like `list` duplicate the first chunk, and empty iterables raise an error.
+- **ASGI**: supports HTTP scopes only (`lifespan` and `websocket` scopes are not passed through), and expects the wrapped app to send a single `http.response.body` message (streaming/multi-chunk responses and stacked ASGI `@middleware` wrappers will hang).
+
+A short example for WSGI middleware:
+
+```python
+import uuid
+from collections.abc import Callable
+
+from baize.wsgi import (
+    NextRequest,
+    NextResponse,
+    PlainTextResponse,
+    Request,
+    Response,
+    Router,
+    middleware,
+    request_response,
+)
+
+
+@middleware
+def request_id(
+    request: NextRequest, next_call: Callable[[NextRequest], NextResponse]
+) -> Response:
+    rid = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request["request_id"] = rid
+    response = next_call(request)
+    response.headers["x-request-id"] = rid
+    return response
+
+
+@request_response
+def homepage(request: Request) -> Response:
+    return PlainTextResponse(f"request_id: {request['request_id']}")
+
+
+@request_response
+def echo(request: Request) -> Response:
+    return PlainTextResponse(request.body)
+
+
+application = request_id(
+    Router(
+        ("/", homepage),
+        ("/echo", echo),
+    )
+)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(application, interface="wsgi", port=8000)
+```
+
+A short example for ASGI middleware:
+
+```python
+import uuid
+from collections.abc import Awaitable, Callable
+
+from baize.asgi import (
+    NextRequest,
+    NextResponse,
+    PlainTextResponse,
+    Request,
+    Response,
+    Router,
+    middleware,
+    request_response,
+)
+
+
+@middleware
+async def request_id(
+    request: NextRequest,
+    next_call: Callable[[NextRequest], Awaitable[NextResponse]],
+) -> Response:
+    rid = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request["request_id"] = rid
+    response = await next_call(request)
+    response.headers["x-request-id"] = rid
+    return response
+
+
+@request_response
+async def homepage(request: Request) -> Response:
+    return PlainTextResponse(f"request_id: {request['request_id']}")
+
+
+@request_response
+async def echo(request: Request) -> Response:
+    return PlainTextResponse(await request.body)
+
+
+application = request_id(
+    Router(
+        ("/", homepage),
+        ("/echo", echo),
+    )
+)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(application, interface="asgi3", port=8000)
+```
+
 ## License
 
 Apache-2.0.
