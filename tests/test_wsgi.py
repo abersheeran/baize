@@ -1,9 +1,12 @@
 import json
+import sys
 import tempfile
 import time
 from inspect import cleandoc
 from pathlib import Path
 from typing import Callable, Generator
+from wsgiref.util import setup_testing_defaults
+from wsgiref.validate import validator
 
 import httpx
 import pytest
@@ -23,6 +26,8 @@ from baize.wsgi import (
     Hosts,
     HTMLResponse,
     JSONResponse,
+    NextRequest,
+    NextResponse,
     Pages,
     PlainTextResponse,
     RedirectResponse,
@@ -34,10 +39,9 @@ from baize.wsgi import (
     Subpaths,
     decorator,
     middleware,
-    NextRequest,
-    NextResponse,
     request_response,
 )
+from baize.wsgi.middleware import ensure_next
 
 
 def test_request_environ_interface():
@@ -859,3 +863,523 @@ def test_next_request():
     ) as client:
         with pytest.raises(RuntimeError):
             client.post("/", content="hello")
+
+
+@middleware
+def wsgi_passthrough(request, next_call):
+    return next_call(request)
+
+
+@pytest.fixture
+def wsgi_exchange():
+    environ = {"QUERY_STRING": "", "delete_me": "before"}
+    setup_testing_defaults(environ)
+    starts = []
+
+    def start_response(status, headers, exc_info=None):
+        starts.append((status, dict(headers)))
+        return lambda data: pytest.fail(f"Unexpected outer write: {data!r}")
+
+    return environ, start_response, starts
+
+
+@pytest.mark.parametrize(
+    ("body_kind", "expected"),
+    [
+        ("list", [b"a", b"b"]),
+        ("tuple", [b"a", b"b"]),
+        ("generator", [b"a", b"b"]),
+        ("empty_list", []),
+        ("empty_generator", []),
+        ("write", [b"write", b"a", b"b"]),
+    ],
+)
+def test_middleware_wsgi_validator(wsgi_exchange, body_kind, expected):
+    environ, start_response, starts = wsgi_exchange
+    headers = [("Content-Type", "text/plain")]
+
+    @middleware
+    def mutate(request, next_call):
+        request["added"] = "after"
+        del request["delete_me"]
+        return next_call(request)
+
+    def app(inner_environ, start_response):
+        assert type(inner_environ) is dict
+        assert inner_environ is environ
+        assert inner_environ.copy()["added"] == "after"
+        assert "delete_me" not in inner_environ
+
+        def deferred():
+            start_response("200 OK", headers)
+            if body_kind == "generator":
+                yield b"a"
+                yield b"b"
+
+        if body_kind in {"generator", "empty_generator"}:
+            return deferred()
+        write = start_response("200 OK", headers)
+        if body_kind == "write":
+            write(b"write")
+        if body_kind == "empty_list":
+            return []
+        if body_kind == "tuple":
+            return (b"a", b"b")
+        return [b"a", b"b"]
+
+    result = validator(mutate(validator(app)))(environ, start_response)
+    try:
+        assert list(result) == expected
+        assert starts == [("200 OK", {"content-type": "text/plain"})]
+    finally:
+        result.close()
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_middleware_write_interleaves_with_body(wsgi_exchange, deferred):
+    def app(environ, start_response):
+        def generate():
+            if deferred:
+                write = start_response("200 OK", [])
+                write(b"before")
+            else:
+                write = eager_write
+            write(b"first")
+            yield b"chunk-1"
+            write(b"between")
+            yield b"chunk-2"
+            write(b"after")
+
+        if not deferred:
+            eager_write = start_response("200 OK", [])
+            eager_write(b"before")
+        return generate()
+
+    environ, start_response, _ = wsgi_exchange
+    assert list(wsgi_passthrough(app)(environ, start_response)) == [
+        b"before",
+        b"first",
+        b"chunk-1",
+        b"between",
+        b"chunk-2",
+        b"after",
+    ]
+
+
+@pytest.mark.parametrize("commit", ["replace", "write", "outer_start", "iterate"])
+def test_middleware_start_response_exc_info(wsgi_exchange, commit):
+    error = ValueError("original error")
+
+    def app(environ, start_response):
+        write = start_response("200 OK", [("X-Original", "true")])
+
+        def recover():
+            try:
+                raise error
+            except ValueError:
+                start_response(
+                    "500 Internal Server Error", [("X-Error", "true")], sys.exc_info()
+                )
+
+        def generate():
+            recover()
+            yield b"error body"
+
+        if commit == "replace":
+            recover()
+            return [b"error body"]
+        if commit == "write":
+            write(b"")
+            recover()
+        return generate()
+
+    environ, start_response, starts = wsgi_exchange
+    if commit == "replace":
+        assert list(wsgi_passthrough(app)(environ, start_response)) == [b"error body"]
+        assert starts == [("500 Internal Server Error", {"x-error": "true"})]
+    else:
+        with pytest.raises(ValueError) as raised:
+            if commit == "iterate":
+                response = NextResponse.from_app(
+                    app, NextRequest(environ, start_response)
+                )
+                next(response.render_stream())
+            else:
+                result = wsgi_passthrough(app)(environ, start_response)
+                assert starts == [("200 OK", {"x-original": "true"})]
+                next(iter(result))
+        assert raised.value is error
+
+
+def test_middleware_duplicate_start_response(wsgi_exchange):
+    def app(environ, start_response):
+        start_response("200 OK", [])
+        start_response("200 OK", [])
+        return []
+
+    environ, start_response, _ = wsgi_exchange
+    with pytest.raises(AssertionError, match="Response already started"):
+        wsgi_passthrough(app)(environ, start_response)
+
+
+def test_stacked_wsgi_middleware(wsgi_exchange):
+    events = []
+    produced = []
+
+    def layer(app, label):
+        @middleware
+        def record(request, next_call):
+            events.append(f"enter {label}")
+            response = next_call(request)
+            response.headers[f"x-{label}"] = label
+            events.append(f"exit {label}")
+            return response
+
+        return record(app)
+
+    def app(environ, start_response):
+        events.append("app call")
+        start_response("200 OK", [("x-app", "app")])
+
+        def generate():
+            for chunk in [b"a", b"b", b"c"]:
+                produced.append(chunk)
+                yield chunk
+
+        return generate()
+
+    environ, start_response, starts = wsgi_exchange
+    result = layer(layer(layer(app, "inner"), "middle"), "outer")(
+        environ, start_response
+    )
+    assert events == [
+        "enter outer",
+        "enter middle",
+        "enter inner",
+        "app call",
+        "exit inner",
+        "exit middle",
+        "exit outer",
+    ]
+    assert starts == [
+        (
+            "200 OK",
+            {
+                "x-app": "app",
+                "x-inner": "inner",
+                "x-middle": "middle",
+                "x-outer": "outer",
+            },
+        )
+    ]
+    stream = iter(result)
+    assert produced == []
+    expected = []
+    for chunk in [b"a", b"b", b"c"]:
+        assert next(stream) == chunk
+        expected.append(chunk)
+        assert produced == expected
+    with pytest.raises(StopIteration):
+        next(stream)
+
+
+class CloseableWSGIBody:
+    def __init__(self, *, fail=False):
+        self.fail = fail
+        self.events = []
+
+    def __iter__(self):
+        self.events.append("iter")
+        return self.Stream(self)
+
+    class Stream:
+        def __init__(self, body):
+            self.body = body
+            self.chunks = body.chunks()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.chunks)
+
+        def close(self):
+            self.body.events.append("iterator closed")
+            self.chunks.close()
+
+    def chunks(self):
+        yield b"a"
+        if self.fail:
+            raise ValueError("body failed")
+        yield b"b"
+
+    def close(self):
+        self.events.append("iterable closed")
+
+
+@pytest.mark.parametrize("wrap", ["direct", "render_stream", "iterable"])
+@pytest.mark.parametrize("consume", ["all", "early_close", "unstarted_close"])
+def test_wsgi_middleware_stream_cleanup(wsgi_exchange, wrap, consume):
+    body = CloseableWSGIBody()
+
+    def app(environ, start_response):
+        start_response("200 OK", [])
+        return body
+
+    @middleware
+    def stream(request, next_call):
+        response = next_call(request)
+        if wrap == "direct":
+            return response
+        iterable = (
+            response.render_stream() if wrap == "render_stream" else response.iterable
+        )
+        return StreamResponse(iterable)
+
+    environ, start_response, _ = wsgi_exchange
+    result = stream(app)(environ, start_response)
+    assert body.events == []
+    if consume == "all":
+        assert list(result) == [b"a", b"b"]
+    elif consume == "early_close":
+        assert next(iter(result)) == b"a"
+    result.close()
+    result.close()
+    expected_events = (
+        ["iterable closed"]
+        if consume == "unstarted_close"
+        else ["iter", "iterator closed", "iterable closed"]
+    )
+    assert body.events == expected_events
+
+
+@pytest.mark.parametrize(
+    "outcome", ["replace", "handler_error", "response_error", "body_error"]
+)
+def test_wsgi_middleware_closes_all_next_responses(wsgi_exchange, outcome):
+    bodies = []
+
+    def app(environ, start_response):
+        start_response("200 OK", [])
+        body = CloseableWSGIBody(fail=outcome == "body_error")
+        bodies.append(body)
+        return body
+
+    class BrokenResponse(Response):
+        def __call__(self, environ, start_response):
+            raise ValueError("response failed")
+
+    @middleware
+    def replace(request, next_call):
+        next_call(request)
+        response = next_call(request)
+        if outcome == "handler_error":
+            raise ValueError("handler failed")
+        if outcome == "response_error":
+            return BrokenResponse()
+        if outcome == "body_error":
+            return response
+        return PlainTextResponse("replacement")
+
+    environ, start_response, _ = wsgi_exchange
+    if outcome == "replace":
+        result = replace(app)(environ, start_response)
+        assert all(body.events == [] for body in bodies)
+        assert list(result) == [b"replacement"]
+    else:
+        with pytest.raises(ValueError, match=f"{outcome.partition('_')[0]} failed"):
+            list(replace(app)(environ, start_response))
+    assert len(bodies) == 2
+    if outcome == "body_error":
+        assert bodies[0].events == ["iterable closed"]
+        assert bodies[1].events == ["iter", "iterator closed", "iterable closed"]
+    else:
+        assert all(body.events == ["iterable closed"] for body in bodies)
+
+
+@pytest.mark.parametrize("mode", ["error", "nonempty", "infinite", "empty", "blanks"])
+def test_wsgi_middleware_deferred_start_failure_closes_body(wsgi_exchange, mode):
+    error = ValueError("body failed before the first yield")
+    yielded = []
+
+    class DeferredBody(CloseableWSGIBody):
+        def chunks(self):
+            if mode == "error":
+                raise error
+            if mode == "nonempty":
+                yield b"unexpected"
+            elif mode == "infinite":
+                while True:
+                    assert not yielded, "middleware requested another invalid chunk"
+                    yielded.append(b"unexpected")
+                    yield yielded[-1]
+            elif mode == "blanks":
+                yield b""
+                yield b""
+
+    body = DeferredBody()
+
+    def app(environ, start_response):
+        return body
+
+    environ, start_response, starts = wsgi_exchange
+    if mode == "error":
+        with pytest.raises(ValueError) as raised:
+            wsgi_passthrough(app)(environ, start_response)
+        assert raised.value is error
+    else:
+        match = (
+            "yielded a non-empty chunk before calling 'start_response'"
+            if mode in {"nonempty", "infinite"}
+            else "without calling 'start_response'"
+        )
+        with pytest.raises(RuntimeError, match=match):
+            wsgi_passthrough(app)(environ, start_response)
+    if mode == "infinite":
+        assert yielded == [b"unexpected"]
+    assert starts == []
+    assert body.events == ["iter", "iterator closed", "iterable closed"]
+
+
+def test_wsgi_middleware_ignores_empty_chunks_before_start_response(wsgi_exchange):
+    def app(environ, start_response):
+        yield b""
+        yield b""
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        yield b"ok"
+
+    environ, start_response, starts = wsgi_exchange
+    result = wsgi_passthrough(app)(environ, start_response)
+    assert starts == [("200 OK", {"content-type": "text/plain"})]
+    assert list(result) == [b"ok"]
+
+
+class TrackedWSGIBody(CloseableWSGIBody):
+    def __init__(self, name, closed):
+        super().__init__()
+        self.name = name
+        self.closed = closed
+
+    def close(self):
+        super().close()
+        self.closed.append(self.name)
+
+
+@pytest.mark.parametrize("replacement_kind", ["list", "tracked", "wrapper"])
+@pytest.mark.parametrize("consume", ["all", "early_close", "unstarted_close"])
+def test_wsgi_middleware_closes_replaced_iterables(
+    wsgi_exchange, replacement_kind, consume
+):
+    closed = []
+    wrapper_exits = []
+    original = TrackedWSGIBody("original", closed)
+
+    def app(environ, start_response):
+        start_response("200 OK", [])
+        return original
+
+    @middleware
+    def replace(request, next_call):
+        response = next_call(request)
+        source = response.iterable
+
+        class Wrapper(TrackedWSGIBody):
+            def chunks(self):
+                try:
+                    for chunk in source:
+                        yield chunk.upper()
+                finally:
+                    wrapper_exits.append(True)
+
+        if replacement_kind == "list":
+            response.iterable = [b"x", b"y"]
+        elif replacement_kind == "tracked":
+            response.iterable = TrackedWSGIBody("replacement", closed)
+        else:
+            response.iterable = Wrapper("replacement", closed)
+        return response
+
+    environ, start_response, _ = wsgi_exchange
+    result = replace(app)(environ, start_response)
+    assert closed == []
+    expected = {"list": [b"x", b"y"], "tracked": [b"a", b"b"], "wrapper": [b"A", b"B"]}
+    if consume == "all":
+        assert list(result) == expected[replacement_kind]
+    elif consume == "early_close":
+        assert next(iter(result)) == expected[replacement_kind][0]
+    result.close()
+    result.close()
+
+    # A wrapper may exhaust the original before response cleanup begins.
+    if replacement_kind == "list":
+        assert closed == ["original"]
+    elif replacement_kind == "wrapper" and consume == "all":
+        assert closed == ["original", "replacement"]
+    else:
+        assert closed == ["replacement", "original"]
+    assert original.events.count("iterable closed") == 1
+    assert wrapper_exits == (
+        [True] if replacement_kind == "wrapper" and consume != "unstarted_close" else []
+    )
+
+
+def test_wsgi_middleware_start_response_failure_closes_replaced_iterables(
+    wsgi_exchange,
+):
+    closed = []
+    bodies = iter([TrackedWSGIBody(name, closed) for name in ("earlier", "original")])
+    replacement = TrackedWSGIBody("replacement", closed)
+    error = ValueError("server rejected response headers")
+
+    def app(environ, start_response):
+        start_response("200 OK", [])
+        return next(bodies)
+
+    @middleware
+    def replace(request, next_call):
+        next_call(request)
+        response = next_call(request)
+        response.iterable = replacement
+        return response
+
+    def reject(status, headers, exc_info=None):
+        assert status == "200 OK"
+        raise error
+
+    environ, _, _ = wsgi_exchange
+    with pytest.raises(ValueError) as raised:
+        replace(app)(environ, reject)
+    assert raised.value is error
+    assert closed == ["replacement", "original", "earlier"]
+    assert replacement.events == ["iterable closed"]
+
+
+def test_wsgi_next_response_closes_shared_iterator_once():
+    closed = []
+    body = CloseableWSGIBody()
+    original = iter(body)
+    response = NextResponse(original)
+
+    class Replacement:
+        def __iter__(self):
+            return original
+
+        def close(self):
+            closed.append("replacement")
+
+    response.iterable = Replacement()
+    assert list(response.render_stream()) == [b"a", b"b"]
+    response.close()
+    assert body.events == ["iter", "iterator closed"]
+    assert closed == ["replacement"]
+
+
+def test_wsgi_ensure_next():
+    assert list(ensure_next([b"a", b"b"])) == [b"a", b"b"]
+    assert list(ensure_next([])) == []
+    body = CloseableWSGIBody()
+    result = ensure_next(body)
+    result.close()
+    result.close()
+    assert list(result) == []
+    assert body.events == ["iter", "iterator closed", "iterable closed"]

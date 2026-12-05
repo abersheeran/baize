@@ -1,14 +1,21 @@
 import asyncio
+import gc
 import json
+import os
+import subprocess
+import sys
 import tempfile
+from contextvars import ContextVar
 from functools import partial
 from inspect import cleandoc
 from pathlib import Path
+from types import MappingProxyType
 from typing import AsyncGenerator, Awaitable, Callable, Type
 
 import httpx
 import pytest
 import starlette.testclient
+from starlette.responses import FileResponse as StarletteFileResponse
 from starlette.testclient import TestClient
 
 from baize.asgi import (
@@ -18,7 +25,10 @@ from baize.asgi import (
     Hosts,
     HTMLResponse,
     JSONResponse,
+    NextRequest,
+    NextResponse,
     Pages,
+    PipeStream,
     PlainTextResponse,
     RedirectResponse,
     Request,
@@ -30,12 +40,13 @@ from baize.asgi import (
     WebSocket,
     WebSocketDisconnect,
     decorator,
-    request_response,
-    websocket_session,
     middleware,
-    NextRequest,
-    NextResponse,
+    request_response,
+    send_http_body,
+    send_http_start,
+    websocket_session,
 )
+from baize.asgi import responses as asgi_responses
 from baize.datastructures import FormData, UploadFile
 from baize.exceptions import (
     HTTPException,
@@ -1389,3 +1400,1550 @@ async def test_next_request():
     ) as client:
         with pytest.raises(RuntimeError):
             await client.post("/", content="hello")
+
+
+@middleware
+async def asgi_passthrough(request, next_call):
+    return await next_call(request)
+
+
+@pytest.fixture
+def asgi_exchange():
+    messages = []
+
+    async def receive():
+        pytest.fail("Unexpected receive()")
+
+    async def send(message):
+        messages.append(message)
+
+    return {"type": "http"}, receive, send, messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layers", [1, 3])
+@pytest.mark.parametrize(
+    ("scope_type", "incoming", "outgoing"),
+    [
+        ("lifespan", "lifespan.startup", "lifespan.startup.complete"),
+        ("websocket", "websocket.connect", "websocket.accept"),
+    ],
+)
+async def test_asgi_middleware_passes_through_non_http(
+    layers, scope_type, incoming, outgoing
+):
+    scope = {"type": scope_type}
+    messages = []
+
+    async def receive():
+        return {"type": incoming}
+
+    async def send(message):
+        messages.append(message)
+
+    async def app(inner_scope, inner_receive, inner_send):
+        assert inner_scope is scope
+        assert inner_receive is receive
+        assert inner_send is send
+        assert await inner_receive() == {"type": incoming}
+        await inner_send({"type": outgoing})
+
+    @middleware
+    async def http_only(request, next_call):
+        pytest.fail("HTTP middleware ran for a non-HTTP scope")
+
+    for _ in range(layers):
+        app = http_only(app)
+    await asyncio.wait_for(app(scope, receive, send), timeout=3)
+    assert messages == [{"type": outgoing}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extensions", [None, MappingProxyType({"tls": {}}), ["http.response.debug"]]
+)
+async def test_stacked_asgi_middleware_preserves_scope_context_and_receive(
+    asgi_exchange, extensions
+):
+    scope, _, send, messages = asgi_exchange
+    scope["delete_me"] = True
+    if extensions is not None:
+        scope["extensions"] = extensions
+    context = ContextVar("middleware_context")
+    request_chunks = iter([b"first", b"second", b"last"])
+    received = []
+
+    async def receive():
+        await asyncio.sleep(0)
+        chunk = next(request_chunks)
+        received.append(chunk)
+        return {"type": "http.request", "body": chunk, "more_body": chunk != b"last"}
+
+    @middleware
+    async def mutate(request, next_call):
+        request["added"] = True
+        del request["delete_me"]
+        token = context.set("from middleware")
+        try:
+            return await next_call(request)
+        finally:
+            context.reset(token)
+
+    async def app(inner_scope, receive, send):
+        assert type(inner_scope) is dict
+        assert inner_scope is scope
+        assert inner_scope.get("extensions") is extensions
+        assert inner_scope.copy()["added"] is True
+        assert "delete_me" not in inner_scope
+        assert context.get() == "from middleware"
+        await send_http_start(send, 201, [(b"x-latin1", b"caf\xe9")])
+        while True:
+            message = await receive()
+            await send_http_body(send, message["body"], more_body=message["more_body"])
+            if not message["more_body"]:
+                break
+
+    wrapped = mutate(asgi_passthrough(asgi_passthrough(app)))
+    await asyncio.wait_for(wrapped(scope, receive, send), timeout=3)
+    assert received == [b"first", b"second", b"last"]
+    assert messages[0] == {
+        "type": "http.response.start",
+        "status": 201,
+        "headers": [(b"x-latin1", b"caf\xe9")],
+    }
+    assert [message["body"] for message in messages[1:]] == received + [b""]
+    assert messages[-1]["more_body"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layers", [1, 3])
+@pytest.mark.parametrize("kind", ["stream", "file", "events"])
+async def test_asgi_middleware_streaming_responses(tmp_path, monkeypatch, layers, kind):
+    chunks = [b"first", b"second", b"last"]
+    opened = []
+    closed = []
+
+    async def generate():
+        for chunk in chunks:
+            yield chunk
+
+    async def events():
+        for chunk in chunks:
+            yield ServerSentEvent(data=chunk.decode())
+
+    if kind == "file":
+        open_for_sendfile = asgi_responses.open_for_sendfile
+        run_in_threadpool = asgi_responses.run_in_threadpool
+
+        async def track_open(path):
+            fd = await open_for_sendfile(path)
+            opened.append(fd)
+            return fd
+
+        async def track_close(func, *args):
+            if func is os.close:
+                await asyncio.sleep(0)
+                result = await run_in_threadpool(func, *args)
+                closed.append(args[0])
+                return result
+            return await run_in_threadpool(func, *args)
+
+        monkeypatch.setattr(asgi_responses, "open_for_sendfile", track_open)
+        monkeypatch.setattr(asgi_responses, "run_in_threadpool", track_close)
+        filepath = tmp_path / "middleware.txt"
+        filepath.write_bytes(b"".join(chunks))
+        app = FileResponse(str(filepath), chunk_size=3)
+    elif kind == "events":
+        app = SendEventResponse(events())
+    else:
+        app = StreamResponse(generate())
+
+    for _ in range(layers):
+        app = asgi_passthrough(app)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://testServer/"
+    ) as client:
+        response = await asyncio.wait_for(client.get("/"), timeout=3)
+    assert response.status_code == 200
+    if kind == "events":
+        assert response.content == b"".join(
+            b"data: " + chunk + b"\n\n" for chunk in chunks
+        )
+    else:
+        assert response.content == b"".join(chunks)
+    if kind == "file":
+        assert len(opened) == 1
+        assert closed == opened
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap", ["direct", "render_stream", "iterable"])
+@pytest.mark.parametrize("post_error", [False, True])
+async def test_asgi_middleware_waits_for_post_response_work(
+    asgi_exchange, wrap, post_error
+):
+    scope, _, capture, messages = asgi_exchange
+    final_sent = asyncio.Event()
+    background_done = asyncio.Event()
+
+    async def send(message):
+        await capture(message)
+        if message["type"] == "http.response.body" and not message["more_body"]:
+            final_sent.set()
+
+    async def receive():
+        await final_sent.wait()
+        return {"type": "http.disconnect"}
+
+    async def app(scope, receive, send):
+        await send_http_start(send, 200, [])
+        await send_http_body(send, b"one", more_body=True)
+        await send_http_body(send, b"two")
+        await final_sent.wait()
+        await asyncio.sleep(0)
+        background_done.set()
+        if post_error:
+            raise ValueError("post-response failure")
+
+    @middleware
+    async def stream(request, next_call):
+        response = await next_call(request)
+        if wrap == "direct":
+            return response
+        iterable = (
+            response.render_stream() if wrap == "render_stream" else response.iterable
+        )
+        return StreamResponse(iterable)
+
+    completion = asyncio.wait_for(stream(app)(scope, receive, send), timeout=3)
+    if post_error:
+        with pytest.raises(ValueError, match="post-response failure"):
+            await completion
+    else:
+        await completion
+    assert background_done.is_set()
+    assert [message["body"] for message in messages[1:]] == [b"one", b"two", b""]
+    assert messages[-1]["more_body"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["render_stream", "iterable"])
+async def test_asgi_middleware_transform_breaks_early(asgi_exchange, source):
+    scope, _, send, messages = asgi_exchange
+    producer_closed = asyncio.Event()
+
+    async def receive():
+        await asyncio.Future()
+
+    async def app(scope, receive, send):
+        try:
+            await send_http_start(send, 200, [])
+            while True:
+                await send_http_body(send, b"chunk", more_body=True)
+        finally:
+            producer_closed.set()
+
+    @middleware
+    async def transform(request, next_call):
+        response = await next_call(request)
+        iterable = (
+            response.render_stream() if source == "render_stream" else response.iterable
+        )
+
+        async def first_chunk():
+            async for chunk in iterable:
+                yield chunk.upper()
+                break
+
+        return StreamResponse(first_chunk())
+
+    await asyncio.wait_for(transform(app)(scope, receive, send), timeout=3)
+    assert producer_closed.is_set()
+    assert [message["body"] for message in messages[1:]] == [b"CHUNK", b""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["catch", "propagate", "midstream", "no_start", "no_final"]
+)
+async def test_asgi_middleware_response_errors(asgi_exchange, mode):
+    scope, receive, send, messages = asgi_exchange
+    error = ValueError("app failed")
+
+    async def app(scope, receive, send):
+        if mode == "no_start":
+            return
+        if mode in {"catch", "propagate"}:
+            raise error
+        await send_http_start(send, 200, [])
+        await send_http_body(send, b"first", more_body=True)
+        await send_http_body(send, b"buffered", more_body=True)
+        if mode == "midstream":
+            raise error
+
+    @middleware
+    async def handle(request, next_call):
+        try:
+            return await next_call(request)
+        except ValueError as exc:
+            if mode != "catch":
+                raise
+            assert exc is error
+            return PlainTextResponse("caught", 500)
+
+    completion = asyncio.wait_for(handle(app)(scope, receive, send), timeout=3)
+    if mode == "no_start":
+        with pytest.raises(RuntimeError, match="without sending 'http.response.start'"):
+            await completion
+        assert messages == []
+    elif mode in {"propagate", "midstream"}:
+        with pytest.raises(ValueError) as raised:
+            await completion
+        assert raised.value is error
+        if mode == "propagate":
+            assert messages == []
+        else:
+            assert [message["body"] for message in messages[1:]] == [
+                b"first",
+                b"buffered",
+            ]
+            assert all(message["more_body"] for message in messages[1:])
+    else:
+        await completion
+        assert messages[-1]["more_body"] is False
+        if mode == "catch":
+            assert messages[0]["status"] == 500
+            assert messages[-1]["body"] == b"caught"
+        else:
+            assert [message["body"] for message in messages[1:]] == [
+                b"first",
+                b"buffered",
+                b"",
+            ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "violation", ["body_before_start", "duplicate_start", "body_after_end"]
+)
+async def test_asgi_middleware_rejects_invalid_message_order(asgi_exchange, violation):
+    scope, receive, send, messages = asgi_exchange
+
+    async def app(scope, receive, send):
+        if violation != "body_before_start":
+            await send_http_start(send, 200, [])
+            if violation == "duplicate_start":
+                await send_http_start(send, 200, [])
+            await send_http_body(send, b"body")
+        await send_http_body(send, b"unexpected")
+
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(asgi_passthrough(app)(scope, receive, send), timeout=3)
+    if violation == "body_before_start":
+        assert messages == []
+    elif violation == "duplicate_start":
+        assert len(messages) == 1
+    else:
+        assert [message["body"] for message in messages[1:]] == [b"body", b""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["replace", "handler_error", "post_error"])
+async def test_asgi_middleware_closes_other_responses(asgi_exchange, outcome):
+    scope, _, send, messages = asgi_exchange
+    closed = []
+
+    async def receive():
+        await asyncio.Future()
+
+    async def app(scope, receive, send):
+        number = scope["call"]
+        try:
+            await send_http_start(send, 200, [])
+            if outcome == "post_error" and number == 1:
+                await send_http_body(send, b"first")
+                raise ValueError("post-response failure")
+            await send_http_body(send, b"discarded", more_body=number == 1)
+            await asyncio.Future()
+        finally:
+            closed.append(number)
+
+    @middleware
+    async def handle(request, next_call):
+        request["call"] = 1
+        first = await next_call(request)
+        request["call"] = 2
+        await next_call(request)
+        if outcome == "post_error":
+            return StreamResponse(first.iterable)
+        if outcome == "handler_error":
+            raise ValueError("handler failure")
+        return PlainTextResponse("replacement")
+
+    completion = asyncio.wait_for(handle(app)(scope, receive, send), timeout=3)
+    if outcome == "replace":
+        await completion
+        assert messages[-1]["body"] == b"replacement"
+    else:
+        with pytest.raises(ValueError, match="failure"):
+            await completion
+    assert sorted(closed) == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before_start", "midstream", "post_response"])
+async def test_asgi_middleware_cancels_inner_app(asgi_exchange, phase):
+    scope, receive, capture, _ = asgi_exchange
+    blocked = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def send(message):
+        await capture(message)
+        if message["type"] == "http.response.body" and (
+            phase == "midstream" or not message["more_body"]
+        ):
+            blocked.set()
+
+    async def app(scope, receive, send):
+        try:
+            if phase == "before_start":
+                blocked.set()
+            else:
+                await send_http_start(send, 200, [])
+                await send_http_body(send, b"body", more_body=phase == "midstream")
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    task = asyncio.create_task(asgi_passthrough(app)(scope, receive, send))
+    try:
+        await asyncio.wait_for(blocked.wait(), timeout=3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap", ["direct", "render_stream", "iterable"])
+async def test_asgi_middleware_propagates_inner_self_cancellation(asgi_exchange, wrap):
+    scope, _, send, messages = asgi_exchange
+
+    async def receive():
+        await asyncio.Future()
+
+    async def app(scope, receive, send):
+        await send_http_start(send, 200, [])
+        await send_http_body(send, b"partial", more_body=True)
+        raise asyncio.CancelledError
+
+    @middleware
+    async def wrap_response(request, next_call):
+        response = await next_call(request)
+        if wrap == "direct":
+            return response
+        iterable = (
+            response.render_stream() if wrap == "render_stream" else response.iterable
+        )
+        return StreamResponse(iterable)
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(wrap_response(app)(scope, receive, send), timeout=3)
+    assert [message["body"] for message in messages[1:]] == [b"partial"]
+    assert all(message["more_body"] for message in messages[1:])
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_sse_disconnect(asgi_exchange):
+    scope, _, capture, messages = asgi_exchange
+    first_sent = asyncio.Event()
+    generator_closed = asyncio.Event()
+    receive_calls = 0
+
+    async def receive():
+        nonlocal receive_calls
+        receive_calls += 1
+        await first_sent.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        await capture(message)
+        if message.get("body") == b"data: first\n\n":
+            first_sent.set()
+
+    async def events():
+        try:
+            yield ServerSentEvent(data="first")
+            await asyncio.Future()
+        finally:
+            generator_closed.set()
+
+    app = SendEventResponse(events(), ping_interval=0.01)
+    wrapped = asgi_passthrough(asgi_passthrough(asgi_passthrough(app)))
+    await asyncio.wait_for(wrapped(scope, receive, send), timeout=3)
+    await asyncio.wait_for(generator_closed.wait(), timeout=3)
+    assert first_sent.is_set()
+    assert receive_calls == 1
+    assert messages[-1]["more_body"] is False
+
+
+@pytest.mark.asyncio
+async def test_asgi_next_response_from_app_and_constructor(asgi_exchange):
+    scope, receive, send, messages = asgi_exchange
+
+    async def app(scope, receive, send):
+        await send_http_start(send, 202, [(b"x-test", b"value")])
+        await send_http_body(send, b"first", more_body=True)
+        await send_http_body(send, b"second")
+
+    response = await asyncio.wait_for(
+        NextResponse.from_app(app, NextRequest(scope, receive, send)), timeout=3
+    )
+    assert response.status_code == 202
+    assert response.headers["x-test"] == "value"
+    await asyncio.wait_for(response(scope, receive, send), timeout=3)
+    assert [message["body"] for message in messages[1:]] == [b"first", b"second", b""]
+    await response.aclose()
+    await response.aclose()
+
+    closed = asyncio.Event()
+
+    async def generate():
+        try:
+            yield b"chunk"
+        finally:
+            closed.set()
+
+    response = NextResponse(generate(), 202, {"x-test": "value"})
+    stream = response.render_stream()
+    assert await stream.__anext__() == b"chunk"
+    await stream.aclose()
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_asgi_pipe_stream_eof_and_backpressure():
+    pipe = PipeStream()
+    await pipe.push(b"first")
+    producer = asyncio.create_task(pipe.push(b"second"))
+    await asyncio.sleep(0)
+    assert not producer.done()
+    assert await pipe.__anext__() == b"first"
+    await asyncio.wait_for(producer, timeout=3)
+    await asyncio.wait_for(pipe.push_eof(), timeout=3)
+    assert await pipe.__anext__() == b"second"
+    with pytest.raises(StopAsyncIteration):
+        await pipe.__anext__()
+    with pytest.raises(RuntimeError, match=r"Cannot push chunk after push EOF\."):
+        await pipe.push(b"third")
+
+    pipe = PipeStream()
+    consumer = asyncio.create_task(pipe.__anext__())
+    await asyncio.sleep(0)
+    assert not consumer.done()
+    await pipe.push_eof()
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(consumer, timeout=3)
+
+
+@pytest.mark.asyncio
+async def test_asgi_pipe_stream_error_and_close():
+    pipe = PipeStream()
+    await pipe.push(b"buffered")
+    error = ValueError("producer failed")
+    pipe.set_exception(error)
+    assert await pipe.__anext__() == b"buffered"
+    with pytest.raises(ValueError) as raised:
+        await pipe.__anext__()
+    assert raised.value is error
+
+    pipe = PipeStream()
+    await pipe.push(b"buffered")
+    producer = asyncio.create_task(pipe.push(b"blocked"))
+    await asyncio.sleep(0)
+    assert not producer.done()
+    pipe.close()
+    await asyncio.wait_for(producer, timeout=3)
+
+    pipe = PipeStream()
+    consumer = asyncio.create_task(pipe.__anext__())
+    await asyncio.sleep(0)
+    assert not consumer.done()
+    pipe.close()
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(consumer, timeout=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["close", "error"])
+async def test_asgi_pipe_stream_discarded_push_yields_to_event_loop(stop):
+    pipe = PipeStream()
+    if stop == "close":
+        pipe.close()
+    else:
+        pipe.set_exception(ValueError("producer failed"))
+    producer = asyncio.create_task(pipe.push(b"discarded"))
+    await asyncio.sleep(0)
+    assert not producer.done()
+    await asyncio.wait_for(producer, timeout=3)
+
+
+def test_asgi_middleware_early_close_infinite_stream():
+    script = cleandoc("""
+        import asyncio
+
+        from baize.asgi import PlainTextResponse, middleware, send_http_body, send_http_start
+
+        class Wrapper:
+            def __init__(self, source):
+                self.source = source
+
+            def __aiter__(self):
+                return self.source
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+
+        async def app(scope, receive, send):
+            await send_http_start(send, 200, [])
+            while True:
+                await send_http_body(send, b"chunk", more_body=True)
+
+        @middleware
+        async def truncate(request, next_call):
+            response = await next_call(request)
+            response.iterable = Wrapper(response.iterable)
+            stream = response.render_stream()
+            try:
+                assert await stream.__anext__() == b"chunk"
+            finally:
+                await stream.aclose()
+            return PlainTextResponse("done")
+
+        async def main():
+            messages = []
+
+            async def receive():
+                raise AssertionError("unexpected receive")
+
+            async def send(message):
+                messages.append(message)
+
+            await truncate(app)({"type": "http"}, receive, send)
+            assert messages[0]["status"] == 200
+            assert [message["body"] for message in messages[1:]] == [b"done"]
+
+        asyncio.run(main())
+    """)
+    completion = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        timeout=5,
+    )
+    assert completion.returncode == 0, completion.stderr.decode()
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_early_close_prevents_app_side_effects(asgi_exchange):
+    scope, receive, send, messages = asgi_exchange
+    side_effect = False
+    children = []
+    cancelled_at_close = []
+
+    async def app(scope, receive, send):
+        nonlocal side_effect
+        children.append(asyncio.current_task())
+        await send_http_start(send, 200, [])
+        for chunk in (b"one", b"two", b"three"):
+            await send_http_body(send, chunk, more_body=True)
+        await send_http_body(send)
+        side_effect = True
+
+    class Wrapper:
+        def __init__(self, source):
+            self.source = source
+
+        def __aiter__(self):
+            return self.source
+
+        async def aclose(self):
+            cancelled_at_close.append(children[0].cancelled())
+            await asyncio.sleep(0)
+
+    @middleware
+    async def truncate(request, next_call):
+        response = await next_call(request)
+        response.iterable = Wrapper(response.iterable)
+        stream = response.render_stream()
+        try:
+            assert await stream.__anext__() == b"one"
+        finally:
+            await stream.aclose()
+        return PlainTextResponse("done")
+
+    await asyncio.wait_for(truncate(app)(scope, receive, send), timeout=3)
+    assert cancelled_at_close == [True]
+    assert not side_effect
+    assert [message["body"] for message in messages[1:]] == [b"done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["replace_response", "replace_iterable"])
+@pytest.mark.parametrize("cancel", ["timeout", "explicit"])
+async def test_asgi_cancellation_during_replaced_response_cleanup(
+    asgi_exchange, mode, cancel
+):
+    scope, receive, send, messages = asgi_exchange
+    cleaning = asyncio.Event()
+    cleaned = asyncio.Event()
+    children = []
+
+    async def app(scope, receive, send):
+        children.append(asyncio.current_task())
+        try:
+            await send_http_start(send, 200, [])
+            await send_http_body(send, b"one", more_body=True)
+            await send_http_body(send, b"two", more_body=False)
+        finally:
+            cleaning.set()
+            try:
+                await asyncio.sleep(0.2)
+            finally:
+                cleaned.set()
+
+    async def replacement():
+        yield b"replacement"
+
+    @middleware
+    async def replace(request, next_call):
+        response = await next_call(request)
+        if mode == "replace_response":
+            return PlainTextResponse("replacement")
+        response.iterable = replacement()
+        return response
+
+    task = asyncio.create_task(replace(app)(scope, receive, send))
+    await asyncio.wait_for(cleaning.wait(), timeout=3)
+    if cancel == "timeout":
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(task, timeout=0.05)
+    else:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+    assert cleaned.is_set()
+    assert len(children) == 1
+    assert children[0].cancelled()
+    if mode == "replace_iterable":
+        assert messages[1:] == [
+            {"type": "http.response.body", "body": b"replacement", "more_body": True}
+        ]
+    else:
+        assert messages[1:] == [
+            {"type": "http.response.body", "body": b"replacement", "more_body": False}
+        ]
+
+
+@pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt, SystemExit])
+def test_asgi_pre_start_cancellation_cleanup_error_not_leaked(
+    asgi_exchange, error_type
+):
+    scope, receive, send, _ = asgi_exchange
+    error = error_type("pre-start cleanup failed")
+    loop_exceptions = []
+
+    async def run():
+        started = asyncio.Event()
+
+        async def app(scope, receive, send):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                raise error
+
+        task = asyncio.create_task(
+            NextResponse.from_app(app, NextRequest(scope, receive, send))
+        )
+        await asyncio.wait_for(started.wait(), timeout=3)
+        task.cancel()
+        expected = asyncio.CancelledError if error_type is ValueError else error_type
+        with pytest.raises(expected) as raised:
+            await task
+        if error_type is not ValueError:
+            assert raised.value is error
+
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda _loop, ctx: loop_exceptions.append(ctx))
+    completion = loop.create_task(run())
+    try:
+        while not completion.done():
+            try:
+                loop.run_until_complete(completion)
+            except (KeyboardInterrupt, SystemExit) as exc:
+                assert exc is error
+    finally:
+        gc.collect()
+        loop.close()
+    assert loop_exceptions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drain", [False, True])
+async def test_asgi_cancellation_during_custom_iterable_close(asgi_exchange, drain):
+    scope, receive, send, messages = asgi_exchange
+    closing = asyncio.Event()
+    children = []
+    responses = []
+    close_calls = []
+
+    async def app(scope, receive, send):
+        children.append(asyncio.current_task())
+        await send_http_start(send, 200, [])
+        await send_http_body(send, b"body", more_body=not drain)
+        await asyncio.Future()
+
+    class Replacement:
+        def __init__(self, source):
+            self.source = source
+
+        def __aiter__(self):
+            return self.source
+
+        async def aclose(self):
+            close_calls.append(True)
+            closing.set()
+            await asyncio.Future()
+
+    @middleware
+    async def replace(request, next_call):
+        response = await next_call(request)
+        responses.append(response)
+        response.iterable = Replacement(response.iterable)
+        if not drain:
+            await response.aclose()
+        return response
+
+    task = asyncio.create_task(replace(app)(scope, receive, send))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+    assert len(children) == 1
+    assert children[0].cancelled()
+    assert responses[0]._pipe._closed
+    assert close_calls == [True]
+    assert [message["body"] for message in messages[1:]] == ([b"body"] if drain else [])
+    assert all(message["more_body"] for message in messages[1:])
+
+
+@pytest.mark.asyncio
+async def test_asgi_cancellation_closes_all_next_responses(asgi_exchange):
+    scope, receive, send, messages = asgi_exchange
+    cleaning = asyncio.Event()
+    children = []
+    closed = []
+
+    async def app(scope, receive, send):
+        index = len(children)
+        children.append(asyncio.current_task())
+        try:
+            await send_http_start(send, 200, [])
+            await asyncio.Future()
+        finally:
+            try:
+                if index == 0:
+                    cleaning.set()
+                    await asyncio.Future()
+            finally:
+                closed.append(index)
+
+    @middleware
+    async def discard(request, next_call):
+        for _ in range(3):
+            await next_call(request)
+        raise ValueError("handler failed")
+
+    task = asyncio.create_task(discard(app)(scope, receive, send))
+    try:
+        await asyncio.wait_for(cleaning.wait(), timeout=3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+        assert closed == [0, 1, 2]
+        assert len(children) == 3
+        assert all(child.cancelled() for child in children)
+        assert messages == []
+    finally:
+        for pending in [task, *children]:
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(task, *children, return_exceptions=True)
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("mode", ["direct", "multiple", "discard"])
+def test_asgi_abort_propagates_child_base_exception(asgi_exchange, error_type, mode):
+    scope, receive, send, _ = asgi_exchange
+    error = error_type("child cleanup failed")
+    children = []
+    closed = []
+    responses = []
+
+    async def app(scope, receive, send):
+        index = len(children)
+        children.append(asyncio.current_task())
+        try:
+            await send_http_start(send, 200, [])
+            if mode == "discard":
+                await send_http_body(send, b"partial", more_body=True)
+                raise error
+            await asyncio.Future()
+        finally:
+            closed.append(index)
+            if mode != "discard" and index == 0:
+                raise error
+
+    @middleware
+    async def replace(request, next_call):
+        if mode == "multiple":
+            for _ in range(3):
+                responses.append(await next_call(request))
+            raise ValueError("handler failed")
+        responses.append(await next_call(request))
+        return PlainTextResponse("replacement")
+
+    async def abort():
+        try:
+            with pytest.raises(error_type) as raised:
+                if mode == "direct":
+                    request = NextRequest(scope, receive, send)
+                    response = await NextResponse.from_app(app, request)
+                    responses.append(response)
+                    await response.aclose()
+                else:
+                    await replace(app)(scope, receive, send)
+            assert raised.value is error
+            assert len(children) == (3 if mode == "multiple" else 1)
+            assert closed == list(range(len(children)))
+            assert children[0].done()
+            assert all(child.cancelled() for child in children[1:])
+            assert all(response._pipe._closed for response in responses)
+        finally:
+            for child in children:
+                if not child.done():
+                    child.cancel()
+            await asyncio.gather(*children, return_exceptions=True)
+
+    # asyncio also raises these two task exceptions into the loop runner.
+    loop = asyncio.new_event_loop()
+    completion = loop.create_task(abort())
+    try:
+        while not completion.done():
+            try:
+                loop.run_until_complete(completion)
+            except error_type as exc:
+                assert exc is error
+        completion.result()
+    finally:
+        loop.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layers", [1, 3])
+@pytest.mark.parametrize(
+    "kind", ["full", "single_range", "multi_range", "empty", "head"]
+)
+async def test_asgi_middleware_baize_file_response_falls_back_to_body(
+    asgi_exchange, tmp_path, monkeypatch, layers, kind
+):
+    scope, receive, capture, messages = asgi_exchange
+    zerocopy = {}
+    tls = {"client": "ok"}
+    extensions = {"http.response.zerocopysend": zerocopy, "tls": tls}
+    path_params = {"name": "body.txt"}
+    final_sent = asyncio.Event()
+    ranges = {"single_range": b"bytes=3-10", "multi_range": b"bytes=0-2,65534-65538"}
+    scope.update(
+        method="HEAD" if kind == "head" else "GET",
+        headers=[(b"range", ranges[kind])] if kind in ranges else [],
+        extensions=extensions,
+        remove_before_start=True,
+        remove_after_end=True,
+        outer_deleted=True,
+    )
+    data = b"" if kind == "empty" else bytes(range(251)) * 600
+    path = tmp_path / "body.txt"
+    path.write_bytes(data)
+    file_response = FileResponse(str(path), content_type="text/plain", chunk_size=65536)
+    opened = []
+    closed = []
+    open_for_sendfile = asgi_responses.open_for_sendfile
+    run_in_threadpool = asgi_responses.run_in_threadpool
+
+    async def track_open(path):
+        fd = await open_for_sendfile(path)
+        opened.append(fd)
+        return fd
+
+    async def track_close(func, *args):
+        result = await run_in_threadpool(func, *args)
+        if func is os.close:
+            closed.append(args[0])
+        return result
+
+    monkeypatch.setattr(asgi_responses, "open_for_sendfile", track_open)
+    monkeypatch.setattr(asgi_responses, "run_in_threadpool", track_close)
+
+    async def send(message):
+        await capture(message)
+        if message.get("more_body") is False:
+            final_sent.set()
+
+    async def app(inner_scope, receive, send):
+        assert inner_scope is not scope
+        assert inner_scope["extensions"] == {"tls": tls}
+        assert inner_scope["extensions"]["tls"] is tls
+        inner_scope["mutated_by_app"] = True
+        inner_scope["path_params"] = path_params
+        del inner_scope["remove_before_start"]
+        await file_response(inner_scope, receive, send)
+        await final_sent.wait()
+        inner_scope["mutated_after_end"] = True
+        del inner_scope["remove_after_end"]
+        inner_scope["extensions"] = {"inner_only": {}}
+
+    @middleware
+    async def mutate(request, next_call):
+        response = await next_call(request)
+        assert request["mutated_by_app"] is True
+        assert request["path_params"] is path_params
+        assert "remove_before_start" not in request
+        if request._scope is scope:
+            assert request["extensions"] is extensions
+            request["path_params"] = {"name": "outer"}
+            request["remove_before_start"] = "restored"
+            del request["outer_deleted"]
+        return response
+
+    for _ in range(layers):
+        app = mutate(app)
+    await asyncio.wait_for(app(scope, receive, send), timeout=3)
+    assert scope["extensions"] is extensions
+    assert extensions == {"http.response.zerocopysend": {}, "tls": tls}
+    assert extensions["http.response.zerocopysend"] is zerocopy
+    assert scope["mutated_after_end"] is True
+    assert scope["path_params"] == {"name": "outer"}
+    assert scope["remove_before_start"] == "restored"
+    assert "remove_after_end" not in scope
+    assert "outer_deleted" not in scope
+
+    headers = dict(messages[0]["headers"])
+    assert headers[b"accept-ranges"] == b"bytes"
+    assert headers[b"etag"] == file_response.headers["etag"].encode("ascii")
+    if kind == "multi_range":
+        content_type, boundary = headers[b"content-type"].split(b"; boundary=")
+        assert content_type == b"multipart/byteranges"
+        assert b"content-range" not in headers
+        expected = b""
+        for start, end in [(0, 2), (65534, 65538)]:
+            expected += (
+                b"--"
+                + boundary
+                + b"\nContent-Type: text/plain\n"
+                + f"Content-Range: bytes {start}-{end}/{len(data)}\n\n".encode("ascii")
+                + data[start : end + 1]
+                + b"\n"
+            )
+        expected += b"--" + boundary + b"--\n"
+    elif kind == "single_range":
+        assert headers[b"content-type"] == b"text/plain"
+        assert headers[b"content-range"] == f"bytes 3-10/{len(data)}".encode("ascii")
+        expected = data[3:11]
+    else:
+        assert headers[b"content-type"] == b"text/plain"
+        assert b"content-range" not in headers
+        expected = b"" if kind == "head" else data
+    assert messages[0]["status"] == (206 if kind in ranges else 200)
+    assert int(headers[b"content-length"]) == (
+        len(data) if kind == "head" else len(expected)
+    )
+    assert all(message["type"] == "http.response.body" for message in messages[1:])
+    assert b"".join(message["body"] for message in messages[1:]) == expected
+    assert all(message["more_body"] for message in messages[1:-1])
+    assert messages[-1] == {
+        "type": "http.response.body",
+        "body": b"",
+        "more_body": False,
+    }
+    if kind == "full":
+        assert len(messages[1:-1]) > 1
+        assert all(len(message["body"]) <= 65536 for message in messages[1:-1])
+    assert len(opened) == (0 if kind == "head" else 1)
+    assert closed == opened
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layers", [1, 3])
+@pytest.mark.parametrize("kind", ["full", "single_range", "head"])
+async def test_asgi_middleware_starlette_file_response_falls_back_to_body(
+    asgi_exchange, tmp_path, layers, kind
+):
+    scope, _, send, messages = asgi_exchange
+    tls = {"client": "ok"}
+    response_extensions = {
+        f"http.response.{name}": {}
+        for name in ("pathsend", "early_hint", "push", "trailers", "debug")
+    }
+    extensions = {**response_extensions, "tls": tls}
+    scope.update(
+        asgi={"version": "3.0"},
+        method="HEAD" if kind == "head" else "GET",
+        headers=[(b"range", b"bytes=3-10")] if kind == "single_range" else [],
+        extensions=extensions,
+    )
+    data = bytes(range(251)) * 600
+    path = tmp_path / "starlette.txt"
+    path.write_bytes(data)
+    file_response = StarletteFileResponse(path, media_type="text/plain")
+    incoming = iter([{"type": "http.request", "body": b"", "more_body": False}])
+
+    async def receive():
+        message = next(incoming, None)
+        if message is not None:
+            return message
+        await asyncio.Future()
+
+    async def app(inner_scope, receive, send):
+        assert inner_scope is not scope
+        assert inner_scope["extensions"] == {"tls": tls}
+        assert inner_scope["extensions"]["tls"] is tls
+        await file_response(inner_scope, receive, send)
+
+    for _ in range(layers):
+        app = asgi_passthrough(app)
+    await asyncio.wait_for(app(scope, receive, send), timeout=3)
+    assert scope["extensions"] is extensions
+    assert extensions == {**response_extensions, "tls": tls}
+    assert all(extensions[key] is value for key, value in response_extensions.items())
+    headers = dict(messages[0]["headers"])
+    if kind == "single_range":
+        assert messages[0]["status"] == 206
+        assert headers[b"content-range"] == f"bytes 3-10/{len(data)}".encode("ascii")
+        assert headers[b"content-length"] == b"8"
+        expected = data[3:11]
+    else:
+        assert messages[0]["status"] == 200
+        assert b"content-range" not in headers
+        assert int(headers[b"content-length"]) == len(data)
+        expected = b"" if kind == "head" else data
+    assert all(message["type"] == "http.response.body" for message in messages[1:])
+    assert b"".join(message["body"] for message in messages[1:]) == expected
+    assert messages[-1]["more_body"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_type", "extension"),
+    [
+        (FileResponse, "http.response.zerocopysend"),
+        (StarletteFileResponse, "http.response.pathsend"),
+    ],
+)
+async def test_asgi_middleware_replacement_file_keeps_outer_extensions(
+    asgi_exchange, tmp_path, response_type, extension
+):
+    scope, receive, send, messages = asgi_exchange
+    extensions = {extension: {}}
+    scope.update(method="GET", headers=[], extensions=extensions)
+    path = tmp_path / "replacement.txt"
+    path.write_bytes(b"replacement")
+
+    async def app(inner_scope, receive, send):
+        assert inner_scope["extensions"] == {}
+        await PlainTextResponse("discarded")(inner_scope, receive, send)
+
+    @middleware
+    async def replace(request, next_call):
+        await next_call(request)
+        assert request["extensions"] is extensions
+        return response_type(str(path))
+
+    await asyncio.wait_for(replace(app)(scope, receive, send), timeout=3)
+    assert scope["extensions"] is extensions
+    assert extensions == {extension: {}}
+    assert [message["type"] for message in messages] == [
+        "http.response.start",
+        extension,
+    ]
+    assert dict(messages[0]["headers"])[b"content-length"] == b"11"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    ["http.response.zerocopysend", "http.response.pathsend", "http.response.trailers"],
+)
+@pytest.mark.parametrize("phase", ["before_start", "after_start", "after_end"])
+async def test_asgi_middleware_rejects_invalid_response_extensions(
+    asgi_exchange, kind, phase
+):
+    scope, receive, send, messages = asgi_exchange
+    scope["extensions"] = {kind: {}}
+
+    async def app(inner_scope, receive, send):
+        assert kind not in inner_scope["extensions"]
+        if phase != "before_start":
+            await send_http_start(send, 200, [])
+        if phase == "after_end":
+            await send_http_body(send, b"complete")
+        await send({"type": kind})
+
+    with pytest.raises(RuntimeError) as raised:
+        await asyncio.wait_for(asgi_passthrough(app)(scope, receive, send), timeout=3)
+    assert str(raised.value) == f"Unsupported ASGI response message type: {kind!r}."
+    if phase == "before_start":
+        assert messages == []
+    elif phase == "after_start":
+        assert [message["type"] for message in messages] == ["http.response.start"]
+    else:
+        assert [message["body"] for message in messages[1:]] == [b"complete", b""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap_original", [False, True])
+@pytest.mark.parametrize("consume", ["all", "early_close", "discard"])
+async def test_asgi_middleware_closes_replaced_iterables(
+    asgi_exchange, monkeypatch, wrap_original, consume
+):
+    scope, receive, capture, messages = asgi_exchange
+    final_sent = asyncio.Event()
+    drains_original = wrap_original and consume == "all"
+    closed = []
+    children = []
+    responses = []
+    generator_exits = []
+
+    async def send(message):
+        await capture(message)
+        if message.get("more_body") is False:
+            final_sent.set()
+
+    async def app(scope, receive, send):
+        children.append(asyncio.current_task())
+        try:
+            await send_http_start(send, 200, [])
+            await send_http_body(send, b"one", more_body=True)
+            if drains_original:
+                await send_http_body(send, b"two")
+                await final_sent.wait()
+            else:
+                await asyncio.Future()
+        finally:
+            closed.append("app")
+
+    @middleware
+    async def replace(request, next_call):
+        response = await next_call(request)
+        responses.append(response)
+        source = response.iterable
+        close_pipe = source.close
+
+        def track_close():
+            closed.append("pipe")
+            close_pipe()
+
+        monkeypatch.setattr(source, "close", track_close)
+
+        async def generate():
+            try:
+                if wrap_original:
+                    async for chunk in source:
+                        yield chunk.upper()
+                else:
+                    yield b"ONE"
+                    yield b"TWO"
+            finally:
+                generator_exits.append(True)
+
+        generator = generate()
+
+        class Replacement:
+            def __aiter__(self):
+                return generator
+
+            async def aclose(self):
+                closed.append("replacement")
+                await generator.aclose()
+
+        response.iterable = Replacement()
+        if consume == "all":
+            return response
+        if consume == "early_close":
+            stream = response.render_stream()
+            try:
+                assert await stream.__anext__() == b"ONE"
+            finally:
+                await stream.aclose()
+        return PlainTextResponse("discarded")
+
+    await asyncio.wait_for(replace(app)(scope, receive, send), timeout=3)
+    assert len(children) == 1
+    assert children[0].done()
+    assert children[0].cancelled() is not drains_original
+    assert responses[0]._pipe._drained is drains_original
+    assert responses[0]._pipe._closed is not drains_original
+    assert closed == (
+        ["replacement", "app"] if drains_original else ["pipe", "app", "replacement"]
+    )
+    for _ in range(2):
+        await responses[0].aclose()
+    assert responses[0]._pipe._closed
+    assert closed == (
+        ["replacement", "app", "pipe"]
+        if drains_original
+        else ["pipe", "app", "replacement"]
+    )
+    assert generator_exits == ([] if consume == "discard" else [True])
+    assert b"".join(message["body"] for message in messages[1:]) == (
+        b"ONETWO" if consume == "all" else b"discarded"
+    )
+    assert messages[-1]["more_body"] is False
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_abort_unblocks_app_sending_in_finally(asgi_exchange):
+    scope, receive, send, messages = asgi_exchange
+    finally_sent = False
+    children = []
+
+    async def app(scope, receive, send):
+        nonlocal finally_sent
+        children.append(asyncio.current_task())
+        await send_http_start(send, 200, [])
+        try:
+            await send_http_body(send, b"one", more_body=True)
+            await send_http_body(send, b"two", more_body=True)
+        finally:
+            await send_http_body(send, b"bye")
+            finally_sent = True
+
+    @middleware
+    async def discard(request, next_call):
+        await next_call(request)
+        return PlainTextResponse("replacement")
+
+    await asyncio.wait_for(discard(app)(scope, receive, send), timeout=3)
+    assert finally_sent
+    assert len(children) == 1
+    assert children[0].cancelled()
+    assert [message["body"] for message in messages[1:]] == [b"replacement"]
+
+
+@pytest.mark.asyncio
+async def test_asgi_next_response_closes_non_iterator_async_iterable_on_early_abort(
+    asgi_exchange,
+):
+    scope, receive, send, _ = asgi_exchange
+    closed = []
+    children = []
+
+    async def app(scope, receive, send):
+        children.append(asyncio.current_task())
+        try:
+            await send_http_start(send, 200, [])
+            await send_http_body(send, b"one", more_body=True)
+            await asyncio.Future()
+        finally:
+            closed.append("app")
+
+    class IterableWithoutAclose:
+        def __init__(self, source):
+            self.source = source
+
+        def __aiter__(self):
+            async def generate():
+                try:
+                    async for chunk in self.source:
+                        yield chunk.upper()
+                finally:
+                    closed.append("iterator")
+
+            return generate()
+
+    response = await NextResponse.from_app(app, NextRequest(scope, receive, send))
+    response.iterable = IterableWithoutAclose(response.iterable)
+    stream = response.render_stream()
+    try:
+        assert await stream.__anext__() == b"ONE"
+    finally:
+        await stream.aclose()
+    assert closed == ["app", "iterator"]
+    assert len(children) == 1
+    assert children[0].cancelled()
+
+
+@pytest.mark.asyncio
+async def test_asgi_next_response_wait_propagates_post_response_error(asgi_exchange):
+    scope, receive, send, _ = asgi_exchange
+    finish = asyncio.Event()
+    error = ValueError("post-response work failed")
+    children = []
+
+    async def app(scope, receive, send):
+        children.append(asyncio.current_task())
+        await send_http_start(send, 200, [])
+        await send_http_body(send, b"data")
+        await finish.wait()
+        raise error
+
+    response = await NextResponse.from_app(app, NextRequest(scope, receive, send))
+    try:
+        assert [chunk async for chunk in response.render_stream()] == [b"data"]
+        assert len(children) == 1
+        assert not children[0].done()
+        finish.set()
+        with pytest.raises(ValueError) as raised:
+            await asyncio.wait_for(response.wait(), timeout=3)
+        assert raised.value is error
+        assert children[0].done()
+        await response.wait()
+    finally:
+        await response.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_before_iteration", [True, False])
+async def test_asgi_next_response_cannot_render_twice(close_before_iteration):
+    iterations = []
+
+    class ReusableBody:
+        async def __aiter__(self):
+            iterations.append(True)
+            yield b"body"
+
+    response = NextResponse(ReusableBody())
+    if close_before_iteration:
+        await response.aclose()
+    else:
+        assert [chunk async for chunk in response.render_stream()] == [b"body"]
+    assert [chunk async for chunk in response.render_stream()] == []
+    assert iterations == ([] if close_before_iteration else [True])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit])
+async def test_asgi_next_response_closes_original_after_replacement_close_error(
+    error_type,
+):
+    closed = []
+    error = error_type("replacement cleanup failed")
+
+    class Body:
+        def __init__(self, name):
+            self.name = name
+
+        async def __aiter__(self):
+            yield b"unused"
+
+        async def aclose(self):
+            closed.append(self.name)
+            if self.name == "replacement":
+                raise error
+
+    response = NextResponse(Body("original"))
+    response.iterable = Body("replacement")
+    with pytest.raises(error_type) as raised:
+        await response.aclose()
+    assert raised.value is error
+    await response.aclose()
+    assert closed == ["replacement", "original"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["start", "body", "end"])
+async def test_asgi_middleware_send_failure_closes_inner_app(asgi_exchange, phase):
+    scope, receive, _, _ = asgi_exchange
+    error = RuntimeError("outer send failed")
+    children = []
+    closed = []
+
+    async def app(scope, receive, send):
+        children.append(asyncio.current_task())
+        try:
+            await send_http_start(send, 200, [])
+            await send_http_body(send, b"one", more_body=True)
+            await send_http_body(send, b"two")
+            await asyncio.Future()
+        finally:
+            await asyncio.sleep(0)
+            closed.append(True)
+
+    async def send(message):
+        if (
+            (phase == "start" and message["type"] == "http.response.start")
+            or (phase == "body" and message.get("body") == b"two")
+            or (phase == "end" and message.get("more_body") is False)
+        ):
+            raise error
+
+    with pytest.raises(RuntimeError) as raised:
+        await asyncio.wait_for(asgi_passthrough(app)(scope, receive, send), timeout=3)
+    assert raised.value is error
+    assert len(children) == 1
+    assert children[0].cancelled()
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_stacked_asgi_middleware_applies_streaming_backpressure(asgi_exchange):
+    scope, receive, capture, messages = asgi_exchange
+    chunks = [str(index).encode("ascii") for index in range(24)]
+    produced = []
+    first_sent = asyncio.Event()
+    produce_more = asyncio.Event()
+    release_send = asyncio.Event()
+
+    async def app(scope, receive, send):
+        await send_http_start(send, 200, [])
+        for chunk in chunks:
+            produced.append(chunk)
+            await send_http_body(send, chunk, more_body=True)
+            if chunk == chunks[0]:
+                await produce_more.wait()
+        await send_http_body(send)
+
+    async def send(message):
+        await capture(message)
+        if message.get("body") == chunks[0]:
+            first_sent.set()
+            await release_send.wait()
+
+    wrapped = asgi_passthrough(asgi_passthrough(asgi_passthrough(app)))
+    task = asyncio.create_task(wrapped(scope, receive, send))
+    try:
+        await asyncio.wait_for(first_sent.wait(), timeout=3)
+        assert produced == chunks[:1]
+        assert messages[1]["body"] == chunks[0]
+        produce_more.set()
+        # Let the runnable producers fill the pipes while outer send is blocked.
+        for _ in chunks:
+            await asyncio.sleep(0)
+        # Three queued chunks, two forwarding chunks and one blocked app push.
+        assert 1 < len(produced) <= 1 + 3 + 2 + 1
+        assert len(messages) == 2
+        assert not task.done()
+        release_send.set()
+        await asyncio.wait_for(task, timeout=3)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert produced == chunks
+    assert [message["body"] for message in messages[1:]] == [*chunks, b""]
+    assert all(message["more_body"] for message in messages[1:-1])
+    assert messages[-1]["more_body"] is False
