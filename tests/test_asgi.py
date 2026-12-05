@@ -1892,14 +1892,21 @@ async def test_asgi_middleware_sse_disconnect(asgi_exchange):
 async def test_asgi_next_response_from_app_and_constructor(asgi_exchange):
     scope, receive, send, messages = asgi_exchange
 
+    class CustomResponse(NextResponse):
+        def __init__(self, iterable, status_code=200, headers=None):
+            assert status_code == 202
+            assert headers["x-test"] == "value"
+            super().__init__(iterable, status_code, headers)
+
     async def app(scope, receive, send):
         await send_http_start(send, 202, [(b"x-test", b"value")])
         await send_http_body(send, b"first", more_body=True)
         await send_http_body(send, b"second")
 
     response = await asyncio.wait_for(
-        NextResponse.from_app(app, NextRequest(scope, receive, send)), timeout=3
+        CustomResponse.from_app(app, NextRequest(scope, receive, send)), timeout=3
     )
+    assert isinstance(response, CustomResponse)
     assert response.status_code == 202
     assert response.headers["x-test"] == "value"
     await asyncio.wait_for(response(scope, receive, send), timeout=3)
@@ -1923,13 +1930,49 @@ async def test_asgi_next_response_from_app_and_constructor(asgi_exchange):
 
 
 @pytest.mark.asyncio
-async def test_asgi_pipe_stream_eof_and_backpressure():
+async def test_asgi_next_response_constructor_failure_closes_producer(asgi_exchange):
+    scope, receive, send, _ = asgi_exchange
+    producer = None
+    cleaned = asyncio.Event()
+    error = ValueError("response construction failed")
+
+    class BrokenResponse(NextResponse):
+        def __init__(self, iterable, status_code=200, headers=None):
+            raise error
+
+    async def app(scope, receive, send):
+        nonlocal producer
+        producer = asyncio.current_task()
+        try:
+            await send_http_start(send, 202, [])
+            await asyncio.Future()
+        finally:
+            cleaned.set()
+
+    try:
+        with pytest.raises(ValueError) as raised:
+            await asyncio.wait_for(
+                BrokenResponse.from_app(app, NextRequest(scope, receive, send)),
+                timeout=3,
+            )
+        assert raised.value is error
+        assert cleaned.is_set()
+        assert producer.cancelled()
+    finally:
+        if producer is not None and not producer.done():
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_chunk", [b"", b"first"])
+async def test_asgi_pipe_stream_eof_and_backpressure(first_chunk):
     pipe = PipeStream()
-    await pipe.push(b"first")
+    await pipe.push(first_chunk)
     producer = asyncio.create_task(pipe.push(b"second"))
     await asyncio.sleep(0)
     assert not producer.done()
-    assert await pipe.__anext__() == b"first"
+    assert await pipe.__anext__() == first_chunk
     await asyncio.wait_for(producer, timeout=3)
     await asyncio.wait_for(pipe.push_eof(), timeout=3)
     assert await pipe.__anext__() == b"second"
@@ -2274,7 +2317,7 @@ async def test_asgi_cancellation_closes_all_next_responses(asgi_exchange):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=3)
-        assert closed == [0, 1, 2]
+        assert sorted(closed) == [0, 1, 2]
         assert len(children) == 3
         assert all(child.cancelled() for child in children)
         assert messages == []
@@ -2817,22 +2860,467 @@ async def test_asgi_next_response_wait_propagates_post_response_error(asgi_excha
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_call", ["close", "wait", "cancel_wait"])
+async def test_asgi_next_response_concurrent_cleanup(asgi_exchange, concurrent_call):
+    scope, receive, send, _ = asgi_exchange
+    cleaning = asyncio.Event()
+    finish = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def app(scope, receive, send):
+        await send_http_start(send, 200, [])
+        try:
+            await finish.wait()
+        finally:
+            cleaning.set()
+            await finish.wait()
+            cleaned.set()
+
+    response = await NextResponse.from_app(app, NextRequest(scope, receive, send))
+    producer = response._task
+    callers = []
+    try:
+        if concurrent_call != "close":
+            callers.append(asyncio.create_task(response.wait()))
+            await asyncio.sleep(0)
+        callers.append(asyncio.create_task(response.aclose()))
+        await asyncio.wait_for(cleaning.wait(), timeout=3)
+        if concurrent_call == "close":
+            callers.append(asyncio.create_task(response.aclose()))
+            await asyncio.sleep(0)
+        elif concurrent_call == "cancel_wait":
+            callers[0].cancel()
+            await asyncio.sleep(0)
+        assert all(not caller.done() for caller in callers)
+        assert response._task is producer
+        assert response._pipe._closed
+        finish.set()
+        results = await asyncio.wait_for(
+            asyncio.gather(*callers, return_exceptions=True), timeout=3
+        )
+        assert results[1] is None
+        if concurrent_call != "close":
+            assert isinstance(results[0], asyncio.CancelledError)
+        else:
+            assert results[0] is None
+        assert cleaned.is_set()
+        assert producer.cancelled()
+        assert response._task is None
+        await response.wait()
+    finally:
+        finish.set()
+        await response.aclose()
+        await asyncio.gather(*callers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("post_response_error", [False, True])
+@pytest.mark.parametrize("discarded_starts_first", [False, True])
+async def test_asgi_middleware_aborts_discarded_producer_before_wait(
+    asgi_exchange, post_response_error, discarded_starts_first
+):
+    scope, receive, send, messages = asgi_exchange
+    first_started = asyncio.Event()
+    discarded_closed = asyncio.Event()
+    producers = []
+    starts = []
+    error = ValueError("post-response work failed")
+
+    async def app(scope, receive, send):
+        index = len(producers)
+        producers.append(asyncio.current_task())
+        if index == 0:
+            if discarded_starts_first:
+                await first_started.wait()
+            await send_http_start(send, 200, [])
+            starts.append(index)
+            first_started.set()
+            await send_http_body(send, b"drained")
+            await discarded_closed.wait()
+            if post_response_error:
+                raise error
+        else:
+            try:
+                if not discarded_starts_first:
+                    await first_started.wait()
+                await send_http_start(send, 200, [])
+                starts.append(index)
+                first_started.set()
+                await asyncio.Future()
+            finally:
+                discarded_closed.set()
+
+    @middleware
+    async def replace(request, next_call):
+        drained, _ = await asyncio.gather(next_call(request), next_call(request))
+        assert [chunk async for chunk in drained.render_stream()] == [b"drained"]
+        return PlainTextResponse("replacement")
+
+    invocation = asyncio.wait_for(replace(app)(scope, receive, send), timeout=3)
+    if post_response_error:
+        with pytest.raises(ValueError) as raised:
+            await invocation
+        assert raised.value is error
+    else:
+        await invocation
+    assert starts == ([1, 0] if discarded_starts_first else [0, 1])
+    assert producers[0].done()
+    assert not producers[0].cancelled()
+    assert producers[1].cancelled()
+    assert discarded_closed.is_set()
+    assert [message["body"] for message in messages[1:]] == [b"replacement"]
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_cancels_all_discarded_producers_upfront(asgi_exchange):
+    scope, receive, send, messages = asgi_exchange
+    second_closed = asyncio.Event()
+    producers = []
+    closed = []
+
+    async def app(scope, receive, send):
+        index = len(producers)
+        producers.append(asyncio.current_task())
+        try:
+            await send_http_start(send, 200, [])
+            await asyncio.Future()
+        finally:
+            if index == 0:
+                await second_closed.wait()
+                closed.append("first")
+            else:
+                second_closed.set()
+                closed.append("second")
+
+    @middleware
+    async def replace(request, next_call):
+        await asyncio.gather(next_call(request), next_call(request))
+        return PlainTextResponse("replacement")
+
+    try:
+        await asyncio.wait_for(replace(app)(scope, receive, send), timeout=3)
+    finally:
+        second_closed.set()
+        for producer in producers:
+            if not producer.done():
+                producer.cancel()
+        await asyncio.gather(*producers, return_exceptions=True)
+
+    assert len(producers) == 2
+    assert all(producer.cancelled() for producer in producers)
+    assert closed == ["second", "first"]
+    assert [message["body"] for message in messages[1:]] == [b"replacement"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_asgi_middleware_concurrent_next_calls(asgi_exchange, fail):
+    scope, receive, send, messages = asgi_exchange
+    second_entered = asyncio.Event()
+    late_start = asyncio.Event()
+    error = ValueError("failed before sending response start")
+    producers = []
+    calls = []
+    closed = []
+
+    async def app(scope, receive, send):
+        index = len(producers)
+        producers.append(asyncio.current_task())
+        try:
+            if index == 0:
+                await second_entered.wait()
+                if fail:
+                    raise error
+            else:
+                second_entered.set()
+                if fail:
+                    await late_start.wait()
+            await send_http_start(send, 200, [])
+            await send_http_body(send, str(index).encode())
+        finally:
+            closed.append(index)
+
+    @middleware
+    async def concurrent(request, next_call):
+        async def call_next():
+            calls.append(asyncio.current_task())
+            return await next_call(request)
+
+        first, second = await asyncio.gather(call_next(), call_next())
+        assert [chunk async for chunk in second.render_stream()] == [b"1"]
+        return first
+
+    try:
+        result = concurrent(app)(scope, receive, send)
+        if fail:
+            with pytest.raises(ValueError) as raised:
+                await asyncio.wait_for(result, timeout=3)
+            assert raised.value is error
+            assert producers[1].cancelled()
+            assert messages == []
+        else:
+            await asyncio.wait_for(result, timeout=3)
+            assert [message["body"] for message in messages[1:]] == [b"0", b""]
+        assert len(producers) == 2
+        assert all(producer.done() for producer in producers)
+        assert sorted(closed) == [0, 1]
+        results = await asyncio.wait_for(
+            asyncio.gather(*calls, return_exceptions=True), timeout=3
+        )
+        if fail:
+            assert results[0] is error
+            assert isinstance(results[1], asyncio.CancelledError)
+    finally:
+        for task in [*calls, *producers]:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*calls, *producers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_rejects_next_call_after_cleanup(asgi_exchange):
+    scope, receive, send, _ = asgi_exchange
+
+    async def app(scope, receive, send):
+        pytest.fail("A late next_call started the downstream application")
+
+    @middleware
+    async def defer(request, next_call):
+        nonlocal late_call
+        late_call = partial(next_call, request)
+        return PlainTextResponse("done")
+
+    late_call = None
+    await defer(app)(scope, receive, send)
+    with pytest.raises(
+        RuntimeError, match="Cannot call next_call after middleware cleanup started"
+    ):
+        await asyncio.wait_for(late_call(), timeout=3)
+
+
+@pytest.mark.asyncio
+async def test_asgi_next_response_does_not_close_borrowed_pipe(asgi_exchange):
+    scope, receive, send, _ = asgi_exchange
+    effects = []
+    cleaned = asyncio.Event()
+
+    async def app(scope, receive, send):
+        try:
+            await send_http_start(send, 200, [])
+            await send_http_body(send, b"buffered", more_body=True)
+            await send_http_body(send, b"blocked")
+            effects.append("unexpected side effect")
+        finally:
+            cleaned.set()
+
+    owner = await NextResponse.from_app(app, NextRequest(scope, receive, send))
+    producer = owner._task
+    try:
+        await NextResponse(owner.iterable).aclose()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not owner._pipe._closed
+        assert not producer.done()
+        assert effects == []
+    finally:
+        await asyncio.wait_for(owner.aclose(), timeout=3)
+    assert owner._pipe._closed
+    assert producer.cancelled()
+    assert cleaned.is_set()
+    assert effects == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap", ["shared", "transformed", "nested", "manual"])
+async def test_asgi_next_response_duplex_post_preserves_receive(asgi_exchange, wrap):
+    _, _, capture, messages = asgi_exchange
+    scope = {"type": "http", "method": "POST"}
+    started = asyncio.Event()
+    incoming = iter(
+        [
+            {"type": "http.request", "body": b"first ", "more_body": True},
+            {"type": "http.request", "body": b"second", "more_body": False},
+        ]
+    )
+    downstream = None
+    received = []
+
+    async def receive():
+        assert asyncio.current_task() is downstream
+        assert started.is_set()
+        return next(incoming)
+
+    async def send(message):
+        await capture(message)
+        if message["type"] == "http.response.start":
+            started.set()
+
+    async def app(scope, receive, send):
+        nonlocal downstream
+        downstream = asyncio.current_task()
+        await send_http_start(send, 202, [])
+        await started.wait()
+        while True:
+            message = await receive()
+            received.append(message["body"])
+            if not message["more_body"]:
+                break
+        await send_http_body(send, b"".join(received))
+
+    async def transform(source):
+        async for chunk in source:
+            yield chunk.upper()
+
+    def rewrap(response):
+        source = response.iterable if wrap == "shared" else transform(response.iterable)
+        return NextResponse(source, response.status_code, response.headers)
+
+    @middleware
+    async def rewrap_middleware(request, next_call):
+        return rewrap(await next_call(request))
+
+    async def manual(scope, receive, send):
+        response = await NextResponse.from_app(app, NextRequest(scope, receive, send))
+        try:
+            await rewrap(response)(scope, receive, send)
+            await response.wait()
+        finally:
+            await response.aclose()
+
+    wrapped = rewrap_middleware(app)
+    if wrap == "nested":
+        wrapped = asgi_passthrough(wrapped)
+    elif wrap == "manual":
+        wrapped = manual
+    await asyncio.wait_for(wrapped(scope, receive, send), timeout=3)
+    assert received == [b"first ", b"second"]
+    assert messages[0]["status"] == 202
+    expected = b"first second" if wrap == "shared" else b"FIRST SECOND"
+    assert [message["body"] for message in messages[1:]] == [expected, b""]
+
+
+@pytest.mark.asyncio
+async def test_asgi_next_response_propagates_replacement_close_error(
+    asgi_exchange, monkeypatch
+):
+    scope, receive, send, messages = asgi_exchange
+    closed = []
+    error = ValueError("replacement close failed")
+
+    async def app(scope, receive, send):
+        await send_http_start(send, 200, [])
+        try:
+            await send_http_body(send, b"unused", more_body=True)
+            await asyncio.Future()
+        finally:
+            closed.append("app")
+
+    class Replacement:
+        async def __aiter__(self):
+            yield b"replacement"
+
+        async def aclose(self):
+            closed.append("replacement")
+            raise error
+
+    response = await NextResponse.from_app(app, NextRequest(scope, receive, send))
+    producer = response._task
+    close_pipe = response._pipe.close
+
+    def track_close():
+        closed.append("pipe")
+        close_pipe()
+
+    monkeypatch.setattr(response._pipe, "close", track_close)
+    response.iterable = Replacement()
+    try:
+        with pytest.raises(ValueError) as raised:
+            await asyncio.wait_for(response(scope, receive, send), timeout=3)
+        assert raised.value is error
+    finally:
+        await response.aclose()
+    assert closed == ["pipe", "app", "replacement"]
+    assert producer.cancelled()
+    assert response._pipe._closed
+    assert [message["body"] for message in messages[1:]] == [b"replacement"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("close_before_iteration", [True, False])
 async def test_asgi_next_response_cannot_render_twice(close_before_iteration):
     iterations = []
+    closed = []
 
     class ReusableBody:
         async def __aiter__(self):
             iterations.append(True)
-            yield b"body"
+            try:
+                yield b"first"
+                yield b"second"
+            finally:
+                closed.append(True)
 
     response = NextResponse(ReusableBody())
     if close_before_iteration:
         await response.aclose()
     else:
-        assert [chunk async for chunk in response.render_stream()] == [b"body"]
+        stream = response.render_stream()
+        try:
+            assert await stream.__anext__() == b"first"
+            assert [chunk async for chunk in response.render_stream()] == []
+            assert [chunk async for chunk in stream] == [b"second"]
+        finally:
+            await stream.aclose()
     assert [chunk async for chunk in response.render_stream()] == []
-    assert iterations == ([] if close_before_iteration else [True])
+    assert iterations == closed == ([] if close_before_iteration else [True])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+async def test_asgi_next_response_joins_iterable_cleanup(cancel_waiter):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    closes = []
+
+    class Body:
+        async def __aiter__(self):
+            yield b"unused"
+
+        async def aclose(self):
+            closes.append(True)
+            started.set()
+            await response.aclose()
+            await release.wait()
+            finished.set()
+
+    response = NextResponse(Body())
+    owner = asyncio.create_task(response.aclose())
+    waiter = None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3)
+        waiter = asyncio.create_task(response.aclose())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        if cancel_waiter:
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiter, timeout=3)
+            assert not owner.done()
+            assert not finished.is_set()
+        release.set()
+        await asyncio.wait_for(owner, timeout=3)
+        if not cancel_waiter:
+            await asyncio.wait_for(waiter, timeout=3)
+        assert finished.is_set()
+        assert closes == [True]
+    finally:
+        release.set()
+        callers = [owner] if waiter is None else [owner, waiter]
+        for caller in callers:
+            if not caller.done():
+                caller.cancel()
+        await asyncio.gather(*callers, return_exceptions=True)
 
 
 @pytest.mark.asyncio

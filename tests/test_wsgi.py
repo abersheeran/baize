@@ -2,9 +2,12 @@ import json
 import sys
 import tempfile
 import time
+from http.client import parse_headers
 from inspect import cleandoc
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Callable, Generator
+from wsgiref.handlers import SimpleHandler
 from wsgiref.util import setup_testing_defaults
 from wsgiref.validate import validator
 
@@ -883,6 +886,14 @@ def wsgi_exchange():
     return environ, start_response, starts
 
 
+@pytest.fixture
+def wsgi_server():
+    environ = {"QUERY_STRING": ""}
+    setup_testing_defaults(environ)
+    output, errors = BytesIO(), StringIO()
+    return SimpleHandler(BytesIO(), output, errors, environ), output, errors
+
+
 @pytest.mark.parametrize(
     ("body_kind", "expected"),
     [
@@ -966,7 +977,19 @@ def test_middleware_write_interleaves_with_body(wsgi_exchange, deferred):
     ]
 
 
-@pytest.mark.parametrize("commit", ["replace", "write", "outer_start", "iterate"])
+@pytest.mark.parametrize(
+    "commit",
+    [
+        "replace",
+        "write",
+        "outer_start",
+        "empty_yield",
+        "yield",
+        "replaced_prefix",
+        "iterate",
+        "iterable",
+    ],
+)
 def test_middleware_start_response_exc_info(wsgi_exchange, commit):
     error = ValueError("original error")
 
@@ -982,6 +1005,10 @@ def test_middleware_start_response_exc_info(wsgi_exchange, commit):
                 )
 
         def generate():
+            if commit == "empty_yield":
+                yield b""
+            elif commit == "yield":
+                yield b"prefix"
             recover()
             yield b"error body"
 
@@ -994,21 +1021,194 @@ def test_middleware_start_response_exc_info(wsgi_exchange, commit):
         return generate()
 
     environ, start_response, starts = wsgi_exchange
+    initial = ("200 OK", {"x-original": "true"})
+    replacement = ("500 Internal Server Error", {"x-error": "true"})
     if commit == "replace":
         assert list(wsgi_passthrough(app)(environ, start_response)) == [b"error body"]
-        assert starts == [("500 Internal Server Error", {"x-error": "true"})]
+        assert starts == [replacement]
+    elif commit in {"outer_start", "empty_yield"}:
+        result = wsgi_passthrough(app)(environ, start_response)
+        assert starts == [initial]
+        expected = [b"", b"error body"] if commit == "empty_yield" else [b"error body"]
+        assert list(result) == expected
+        assert starts == [initial, replacement]
     else:
+
+        @middleware
+        def prefix(request, next_call):
+            response = next_call(request)
+            original = response.iterable
+
+            def generate():
+                yield b"prefix"
+                yield from original
+
+            response.iterable = generate()
+            return response
+
         with pytest.raises(ValueError) as raised:
-            if commit == "iterate":
+            if commit in {"iterate", "iterable"}:
                 response = NextResponse.from_app(
                     app, NextRequest(environ, start_response)
                 )
-                next(response.render_stream())
+                if commit == "iterate":
+                    next(response.render_stream())
+                else:
+                    next(iter(response.iterable))
             else:
-                result = wsgi_passthrough(app)(environ, start_response)
-                assert starts == [("200 OK", {"x-original": "true"})]
-                next(iter(result))
+                wrap = prefix if commit == "replaced_prefix" else wsgi_passthrough
+                result = iter(wrap(app)(environ, start_response))
+                assert starts == [initial]
+                assert next(result) == b"prefix"
+                next(result)
         assert raised.value is error
+
+
+@pytest.mark.parametrize("layers", [1, 2])
+def test_wsgi_middleware_replaces_headers_and_orders_writes(wsgi_server, layers):
+    responses = []
+
+    def app(environ, start_response):
+        start_response(
+            "200 OK",
+            [
+                ("Content-Type", "text/plain"),
+                ("X-Original", "true"),
+                ("X-Frame-Options", "DENY"),
+                ("Vary", "Accept-Encoding"),
+                ("X-Default", "app"),
+                ("X-Override", "original"),
+                ("X-Secret", "original"),
+                ("X-Private", "original"),
+            ],
+        )
+
+        def generate():
+            try:
+                raise ValueError("recoverable")
+            except ValueError:
+                start_response(
+                    "503 Service Unavailable",
+                    [("Content-Type", "text/plain"), ("X-Interim", "true")],
+                    sys.exc_info(),
+                )
+                write = start_response(
+                    "500 Internal Server Error",
+                    [
+                        ("Content-Type", "text/plain"),
+                        ("X-Error", "true"),
+                        ("X-Frame-Options", "SAMEORIGIN"),
+                        ("X-Internal", "secret"),
+                        ("Vary", "Cookie"),
+                        ("X-Override", "error"),
+                        ("X-Secret", "error"),
+                        ("X-Private", "error"),
+                    ],
+                    sys.exc_info(),
+                )
+            write(b"first;")
+            yield b"second;"
+            write(b"third;")
+            yield b"fourth;"
+            write(b"fifth")
+
+        return generate()
+
+    @middleware
+    def secure(request, next_call):
+        response = next_call(request)
+        responses.append(response)
+        response.headers["X-Frame-Options"] = "DENY"
+        assert response.headers.pop("X-Internal", None) is None
+        response.headers.append("Vary", "Origin")
+        assert response.headers.setdefault("X-Default", "mw") == "app"
+        response.headers["X-Override"] = "inner"
+        del response.headers["X-Secret"]
+        response.set_cookie("inner", "preserved")
+        return response
+
+    @middleware
+    def outer(request, next_call):
+        response = next_call(request)
+        responses.append(response)
+        response.headers["X-Override"] = "outer"
+        del response.headers["X-Private"]
+        response.set_cookie("outer", "preserved")
+        return response
+
+    wrapped = secure(validator(app))
+    if layers == 2:
+        wrapped = outer(wrapped)
+    handler, output, errors = wsgi_server
+    handler.run(validator(wrapped))
+
+    assert errors.getvalue() == ""
+    head, body = output.getvalue().split(b"\r\n\r\n", 1)
+    status, raw_headers = head.split(b"\r\n", 1)
+    assert status == b"HTTP/1.0 500 Internal Server Error"
+    headers = parse_headers(BytesIO(raw_headers + b"\r\n\r\n"))
+    assert headers["x-frame-options"] == "DENY"
+    assert "x-internal" not in headers
+    assert headers["vary"] == "Cookie, Origin"
+    assert headers["x-default"] == "mw"
+    assert headers["x-override"] == ("outer" if layers == 2 else "inner")
+    assert headers["x-error"] == "true"
+    assert "x-interim" not in headers
+    assert "x-original" not in headers
+    assert "x-secret" not in headers
+    if layers == 2:
+        assert "x-private" not in headers
+    cookies = [value.split(";", 1)[0] for value in headers.get_all("Set-Cookie")]
+    assert cookies == (
+        ["inner=preserved", "outer=preserved"] if layers == 2 else ["inner=preserved"]
+    )
+    assert body == b"first;second;third;fourth;fifth"
+    assert [response.status_code for response in responses] == [500] * layers
+
+
+@pytest.mark.parametrize("commit", ["write", "yield", "empty_yield"])
+def test_wsgi_middleware_reraises_exc_info_after_commit(wsgi_server, commit):
+    error = ValueError("original error")
+
+    def app(environ, start_response):
+        write = start_response("200 OK", [("Content-Type", "text/plain")])
+        if commit == "write":
+            write(b"")
+            yield b""
+        elif commit == "yield":
+            yield b"prefix"
+        else:
+            yield b""
+        try:
+            raise error
+        except ValueError:
+            start_response(
+                "500 Internal Server Error",
+                [("Content-Type", "text/plain")],
+                sys.exc_info(),
+            )
+
+    responses = []
+
+    @middleware
+    def capture(request, next_call):
+        response = next_call(request)
+        responses.append(response)
+        return response
+
+    handler, output, _ = wsgi_server
+    handler.setup_environ()
+    handler.result = validator(capture(validator(app)))(
+        handler.environ, handler.start_response
+    )
+    with pytest.raises(ValueError) as raised:
+        handler.finish_response()
+    assert raised.value is error
+    assert handler.headers_sent
+    assert responses[0].status_code == 200
+    assert output.getvalue().startswith(b"HTTP/1.0 200 OK\r\n")
+    if commit == "yield":
+        assert output.getvalue().endswith(b"\r\n\r\nprefix")
 
 
 def test_middleware_duplicate_start_response(wsgi_exchange):
@@ -1020,6 +1220,26 @@ def test_middleware_duplicate_start_response(wsgi_exchange):
     environ, start_response, _ = wsgi_exchange
     with pytest.raises(AssertionError, match="Response already started"):
         wsgi_passthrough(app)(environ, start_response)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_wsgi_middleware_invalid_start_response_status(wsgi_exchange, retry):
+    environ, start_response, starts = wsgi_exchange
+
+    def app(environ, start_response):
+        with pytest.raises(ValueError):
+            start_response("invalid", [])
+        if retry:
+            start_response("200 OK", [("X-Retry", "yes")])
+            yield b"retried"
+
+    if retry:
+        assert list(wsgi_passthrough(app)(environ, start_response)) == [b"retried"]
+        assert starts == [("200 OK", {"x-retry": "yes"})]
+    else:
+        with pytest.raises(RuntimeError, match="without calling 'start_response'"):
+            wsgi_passthrough(app)(environ, start_response)
+        assert starts == []
 
 
 def test_stacked_wsgi_middleware(wsgi_exchange):
@@ -1358,6 +1578,13 @@ def test_wsgi_next_response_closes_shared_iterator_once():
     closed = []
     body = CloseableWSGIBody()
     original = iter(body)
+    close_original = original.close
+
+    def track_original_close():
+        closed.append("original")
+        close_original()
+
+    original.close = track_original_close
     response = NextResponse(original)
 
     class Replacement:
@@ -1371,7 +1598,78 @@ def test_wsgi_next_response_closes_shared_iterator_once():
     assert list(response.render_stream()) == [b"a", b"b"]
     response.close()
     assert body.events == ["iter", "iterator closed"]
-    assert closed == ["replacement"]
+    assert closed == ["original", "replacement"]
+
+
+def test_wsgi_next_response_reentrant_render_keeps_active_iterator():
+    body = CloseableWSGIBody()
+    response = NextResponse(body)
+    stream = response.render_stream()
+    try:
+        assert next(stream) == b"a"
+        assert list(response.render_stream()) == []
+        assert list(stream) == [b"b"]
+    finally:
+        stream.close()
+    assert body.events == ["iter", "iterator closed", "iterable closed"]
+
+
+def test_wsgi_next_response_close_stops_active_stream():
+    response = NextResponse([b"a", b"b"])
+    stream = response.render_stream()
+    assert next(stream) == b"a"
+    response.close()
+    assert list(stream) == []
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("stage", ["iter", "next", "call", "from_app", "middleware"])
+def test_wsgi_middleware_propagates_fatal_cleanup_errors(
+    wsgi_exchange, error_type, stage
+):
+    environ, start_response, _ = wsgi_exchange
+    error = error_type("cleanup failed")
+    closes = []
+
+    class Body:
+        def __iter__(self):
+            if stage == "iter":
+                raise ValueError("iterator creation failed")
+            return self
+
+        def __next__(self):
+            if stage == "from_app":
+                return b"invalid chunk before start_response"
+            raise ValueError("iteration failed")
+
+        def close(self):
+            closes.append(True)
+            raise error
+
+    def app(environ, start_response):
+        if stage != "from_app":
+            start_response("200 OK", [])
+        return Body()
+
+    def reject(status, headers, exc_info=None):
+        raise ValueError("response start failed")
+
+    @middleware
+    def fail(request, next_call):
+        next_call(request)
+        raise ValueError("middleware handler failed")
+
+    with pytest.raises(error_type) as raised:
+        if stage in {"iter", "next"}:
+            ensure_next(Body())
+        elif stage == "call":
+            NextResponse(Body())(environ, reject)
+        elif stage == "from_app":
+            NextResponse.from_app(app, NextRequest(environ, start_response))
+        else:
+            fail(app)(environ, start_response)
+    assert raised.value is error
+    assert closes == [True]
 
 
 def test_wsgi_ensure_next():

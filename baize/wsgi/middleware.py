@@ -11,7 +11,7 @@ from collections.abc import (
 from contextlib import ExitStack, suppress
 from typing import Any, Optional
 
-from ..datastructures import Headers
+from ..datastructures import Headers, MutableHeaders
 from ..typing import Environ, ExcInfo, StartResponse, WSGIApp
 from .requests import Request
 from .responses import Response, StatusStringMapping, StreamingResponse
@@ -47,7 +47,7 @@ class _ClosingIterator(Iterator[bytes]):
             try:
                 self._iterator = iter(self._iterable)
             except BaseException:
-                with suppress(BaseException):
+                with suppress(Exception):
                     self.close()
                 raise
         try:
@@ -56,7 +56,7 @@ class _ClosingIterator(Iterator[bytes]):
             self.close()
             raise
         except BaseException:
-            with suppress(BaseException):
+            with suppress(Exception):
                 self.close()
             raise
 
@@ -90,6 +90,143 @@ def ensure_next(iterable: Iterable[bytes]) -> _ClosingIterator:
     return _ClosingIterator(stream(), iterator.close)
 
 
+_MISSING = object()
+
+
+class _TrackedHeaders(MutableHeaders):
+    __slots__ = ("_ops",)
+
+    def __init__(self, headers: Headers) -> None:
+        super().__init__(headers)
+        self._ops: list[tuple[str, str, str]] = []
+
+    def __setitem__(self, key: str, value: str) -> None:
+        super().__setitem__(key, value)
+        self._ops.append(("set", key.lower(), value))
+
+    def __delitem__(self, key: str) -> None:
+        super().__delitem__(key)
+        self._ops.append(("del", key.lower(), ""))
+
+    def pop(self, key: str, default: Any = _MISSING) -> Any:
+        normalized = key.lower()
+        if default is _MISSING and normalized not in self._dict:
+            raise KeyError(key)
+        value = self._dict.pop(normalized, default)
+        self._ops.append(("del", normalized, ""))
+        return value
+
+    def append(self, key: str, value: str) -> None:
+        current = self.get(key)
+        MutableHeaders.__setitem__(
+            self, key, value if current is None else f"{current}, {value}"
+        )
+        self._ops.append(("append", key.lower(), value))
+
+    def setdefault(self, key: str, default: str = "") -> str:
+        current = self.get(key)
+        if current is None:
+            MutableHeaders.__setitem__(self, key, default)
+            current = default
+        self._ops.append(("setdefault", key.lower(), default))
+        return current
+
+    def clear(self) -> None:
+        self._dict.clear()
+        self._ops[:] = [("clear", "", "")]
+
+    def replay(self, raw_headers: Iterable[tuple[str, str]]) -> MutableHeaders:
+        headers = MutableHeaders(raw_headers)
+        for op, key, value in self._ops:
+            if op == "set":
+                headers[key] = value
+            elif op == "del":
+                headers.pop(key, None)
+            elif op == "append":
+                headers.append(key, value)
+            elif op == "setdefault":
+                headers.setdefault(key, value)
+            elif op == "clear":
+                headers.clear()
+        return headers
+
+
+class _StartResponse:
+    def __init__(self) -> None:
+        self.status_code = 200
+        self.headers = Headers()
+        self.started = False
+        self.headers_sent = False
+        self.pending: deque[bytes] = deque()
+        self._response: Optional["NextResponse"] = None
+        self._outer: Optional[StartResponse] = None
+        self._tracked_headers: Optional[_TrackedHeaders] = None
+
+    def bind(self, response: "NextResponse", start_response: StartResponse) -> None:
+        self._response = response
+        self._outer = start_response
+        if response.headers is not self._tracked_headers:
+            self._tracked_headers = None
+
+    def write(self, data: bytes) -> None:
+        self.headers_sent = True
+        self.pending.append(data)
+
+    def __call__(
+        self,
+        status: str,
+        response_headers: Iterable[tuple[str, str]],
+        exc_info: Optional[ExcInfo] = None,
+    ) -> Callable[[bytes], None]:
+        try:
+            if exc_info is not None:
+                if self.headers_sent:
+                    raise exc_info[1].with_traceback(exc_info[2])
+            elif self.started:
+                raise AssertionError("Response already started")
+
+            status_code = int(status.split(" ", 1)[0])
+            if exc_info is not None and self._outer is not None:
+                response = self._response
+                assert response is not None
+                prev_status, prev_headers = response.status_code, response.headers
+                merged = prev_headers
+                if self._tracked_headers is not None:
+                    merged = self._tracked_headers.replay(response_headers)
+                response.status_code = status_code
+                response.headers = merged
+                try:
+                    self._outer(status, response.list_headers(as_bytes=False), exc_info)
+                except BaseException:
+                    response.status_code, response.headers = prev_status, prev_headers
+                    raise
+            else:
+                self.headers = Headers(response_headers)
+                self.status_code = status_code
+                self.started = True
+            return self.write
+        finally:
+            exc_info = None
+
+    def drain(self) -> Iterator[bytes]:
+        while self.pending:
+            chunk = self.pending.popleft()
+            if chunk:
+                self.headers_sent = True
+            yield chunk
+
+    def stream(self, app_body: Iterator[bytes]) -> Iterator[bytes]:
+        if self._outer is None:
+            self.headers_sent = True
+        yield from self.drain()
+        for chunk in app_body:
+            yield from self.drain()
+            if chunk:
+                self.headers_sent = True
+            yield chunk
+        yield from self.drain()
+
+
 class NextResponse(StreamingResponse[bytes]):
     """
     This is a response object for middleware.
@@ -100,23 +237,25 @@ class NextResponse(StreamingResponse[bytes]):
         iterable: Iterable[bytes],
         status_code: int = 200,
         headers: Optional[Mapping[str, str]] = None,
-        *,
-        _on_headers_sent: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(iterable, status_code, headers)
         self._origin_iterable = iterable
-        self._on_headers_sent = _on_headers_sent
-        self._stream: Optional[_ClosingIterator] = None
+        self._start: Optional[_StartResponse] = None
+        self._iterator: Optional[Iterator[bytes]] = None
         self._closed = False
 
     def render_stream(self) -> Generator[bytes, None, None]:
-        if self._closed:
+        if self._closed or self._iterator is not None:
             return
-        if self._on_headers_sent is not None:
-            self._on_headers_sent()
-        self._stream = _ClosingIterator(self.iterable)
         try:
-            yield from self._stream
+            iterator = iter(self.iterable)
+            self._iterator = iterator
+            for chunk in iterator:
+                if chunk and self._start is not None:
+                    self._start.headers_sent = True
+                yield chunk
+                if self._closed:
+                    break
         finally:
             self.close()
 
@@ -124,18 +263,11 @@ class NextResponse(StreamingResponse[bytes]):
         if self._closed:
             return
         self._closed = True
-        iterables = [self._origin_iterable]
-        seen: set[int] = set()
-        if self._stream is not None:
-            iterables.append(self._stream)
-            seen.add(id(self._stream._iterable))
-            seen.add(id(self._stream._iterator))
-        iterables.append(self.iterable)
+        iterables = (self._origin_iterable, self.iterable, self._iterator)
         with ExitStack() as stack:
-            for iterable in iterables:
-                if id(iterable) in seen:
+            for index, iterable in enumerate(iterables):
+                if any(iterable is later for later in iterables[index + 1 :]):
                     continue
-                seen.add(id(iterable))
                 close = getattr(iterable, "close", None)
                 if close is not None:
                     stack.callback(close)
@@ -143,14 +275,14 @@ class NextResponse(StreamingResponse[bytes]):
     def __call__(
         self, environ: Environ, start_response: StartResponse
     ) -> Iterable[bytes]:
-        if self._on_headers_sent is not None:
-            self._on_headers_sent()
         try:
             start_response(
                 StatusStringMapping[self.status_code], self.list_headers(as_bytes=False)
             )
+            if self._start is not None:
+                self._start.bind(self, start_response)
         except BaseException:
-            with suppress(BaseException):
+            with suppress(Exception):
                 self.close()
             raise
         return _ClosingIterator(self.render_stream(), self.close)
@@ -160,77 +292,46 @@ class NextResponse(StreamingResponse[bytes]):
         """
         This is a helper method to convert a WSGI application into a NextResponse object.
         """
-        status_code = 200
-        headers: Headers = Headers()
-        started = False
-        headers_sent = False
-        pending: deque[bytes] = deque()
-
-        def mark_headers_sent() -> None:
-            nonlocal headers_sent
-            headers_sent = True
-
-        def write(data: bytes) -> None:
-            mark_headers_sent()
-            pending.append(data)
-
-        def start_response(
-            status: str,
-            response_headers: Iterable[tuple[str, str]],
-            exc_info: Optional[ExcInfo] = None,
-        ) -> Callable[[bytes], None]:
-            nonlocal started, status_code, headers
-            if exc_info is not None:
-                try:
-                    if headers_sent:
-                        raise exc_info[1].with_traceback(exc_info[2])
-                finally:
-                    exc_info = None
-            elif started:
-                raise AssertionError("Response already started")
-            started = True
-            status_code = int(status.split(" ", 1)[0])
-            headers = Headers(response_headers)
-            return write
-
-        app_body = _ClosingIterator(app(request._environ, start_response))
+        start = _StartResponse()
+        app_body = _ClosingIterator(app(request._environ, start))
         try:
-            while not started:
-                chunk = next(app_body)
-                if started:
-                    pending.append(chunk)
-                elif chunk:
+            try:
+                while not start.started:
+                    chunk = next(app_body)
+                    if start.started:
+                        start.pending.append(chunk)
+                    elif chunk:
+                        raise RuntimeError(
+                            "WSGI application yielded a non-empty chunk before calling 'start_response'."
+                        )
+            except StopIteration:
+                if not start.started:
                     raise RuntimeError(
-                        "WSGI application yielded a non-empty chunk before calling 'start_response'."
-                    )
-        except StopIteration:
-            if not started:
-                raise RuntimeError(
-                    "WSGI application returned without calling 'start_response'."
-                ) from None
+                        "WSGI application returned without calling 'start_response'."
+                    ) from None
+
+            response = cls(
+                _ClosingIterator(start.stream(app_body), app_body.close),
+                start.status_code,
+                start.headers,
+            )
+            if type(response.headers) is MutableHeaders:
+                tracked = _TrackedHeaders(start.headers)
+                # Preserve changes made by a subclass before tracking was installed.
+                for key in start.headers:
+                    if key not in response.headers:
+                        del tracked[key]
+                for key, value in response.headers.items():
+                    if tracked.get(key) != value:
+                        tracked[key] = value
+                response.headers = tracked
+                start._tracked_headers = tracked
+            response._start = start
+            return response
         except BaseException:
-            with suppress(BaseException):
+            with suppress(Exception):
                 app_body.close()
             raise
-
-        def drain() -> Iterator[bytes]:
-            while pending:
-                yield pending.popleft()
-
-        def stream() -> Iterator[bytes]:
-            mark_headers_sent()
-            yield from drain()
-            for chunk in app_body:
-                yield from drain()
-                yield chunk
-            yield from drain()
-
-        return NextResponse(
-            _ClosingIterator(stream(), app_body.close),
-            status_code,
-            headers,
-            _on_headers_sent=mark_headers_sent,
-        )
 
 
 def middleware(
@@ -280,7 +381,7 @@ def middleware(
                 response = handler(request, next_call)
                 result = response(environ, start_response)
             except BaseException:
-                with suppress(BaseException):
+                with suppress(Exception):
                     next_responses.close()
                 raise
             return _ClosingIterator(result, next_responses.close)

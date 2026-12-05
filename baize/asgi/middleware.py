@@ -1,6 +1,5 @@
 import asyncio
 import functools
-from collections import deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -21,31 +20,31 @@ from .responses import Response, StreamingResponse
 
 class PipeStream(AsyncIterator[bytes]):
     def __init__(self) -> None:
-        self._chunks: deque[bytes] = deque()
+        self._chunk: Optional[bytes] = None
         self._not_empty = asyncio.Event()
         self._not_full = asyncio.Event()
         self._not_full.set()
-        self._pushed_eof = False
+        self._eof = False
         self._drained = False
         self._closed = False
         self._exception: Optional[BaseException] = None
 
     async def push(self, chunk: bytes) -> None:
         while True:
-            if self._pushed_eof:
+            if self._eof:
                 raise RuntimeError("Cannot push chunk after push EOF.")
             if self._closed or self._exception is not None:
                 await asyncio.sleep(0)
                 return
-            if not self._chunks:
+            if self._chunk is None:
                 break
             await self._not_full.wait()
-        self._chunks.append(chunk)
+        self._chunk = chunk
         self._not_full.clear()
         self._not_empty.set()
 
     async def push_eof(self) -> None:
-        self._pushed_eof = True
+        self._eof = True
         self._not_empty.set()
         self._not_full.set()
 
@@ -58,22 +57,22 @@ class PipeStream(AsyncIterator[bytes]):
 
     def close(self) -> None:
         self._closed = True
-        self._chunks.clear()
+        self._chunk = None
         self._exception = None
         self._not_empty.set()
         self._not_full.set()
 
     async def __anext__(self) -> bytes:
         while not self._closed:
-            if self._chunks:
-                chunk = self._chunks.popleft()
+            if self._chunk is not None:
+                chunk, self._chunk = self._chunk, None
                 self._not_full.set()
-                if not self._pushed_eof and self._exception is None:
+                if not self._eof and self._exception is None:
                     self._not_empty.clear()
                 return chunk
             if self._exception is not None:
                 raise self._exception
-            if self._pushed_eof:
+            if self._eof:
                 self._drained = True
                 break
             await self._not_empty.wait()
@@ -89,27 +88,6 @@ class NextRequest(Request, MutableMapping[str, Any]):
 
     def stream(self) -> AsyncIterator[bytes]:
         raise RuntimeError("Cannot read request body in middleware.")
-
-
-async def _abort_task(task: "asyncio.Task[None]") -> None:
-    outer_cancelled = False
-    if not task.done():
-        done = asyncio.Event()
-        task.add_done_callback(lambda _: done.set())
-        task.cancel()
-        while not done.is_set():
-            try:
-                await done.wait()
-            except asyncio.CancelledError:
-                outer_cancelled = True
-                if not task.done():
-                    task.cancel()
-    if not task.cancelled():
-        exc = task.exception()
-        if exc is not None and not isinstance(exc, Exception):
-            raise exc
-    if outer_cancelled:
-        raise asyncio.CancelledError
 
 
 def _noop() -> None:
@@ -147,6 +125,68 @@ def _prepare_downstream_scope(scope: Scope) -> tuple[Scope, Callable[[], None]]:
     return downstream_scope, sync_scope
 
 
+class _Downstream:
+    def __init__(self, pipe: PipeStream, task: "asyncio.Task[None]") -> None:
+        self.pipe = pipe
+        self.task: Optional["asyncio.Task[None]"] = task
+        self._aborting = False
+
+    @property
+    def body_complete(self) -> bool:
+        # An app may send EOF while its final chunk is still buffered.
+        return self.pipe._drained
+
+    def close_pipe(self) -> None:
+        if not self.pipe._closed:
+            self.pipe.close()
+
+    def cancel(self) -> None:
+        task = self.task
+        if task is not None and not task.done() and not self._aborting:
+            self._aborting = True
+            task.cancel()
+        self.close_pipe()
+
+    async def aclose(self) -> None:
+        task = self.task
+        self.cancel()
+        if task is None:
+            return
+
+        outer_cancelled = False
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                outer_cancelled = True
+                if not task.done():
+                    task.cancel()
+        self.task = None
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None and not isinstance(exc, Exception):
+                raise exc
+        if outer_cancelled:
+            raise asyncio.CancelledError
+
+    async def wait(self) -> None:
+        task = self.task
+        if task is None:
+            return
+        if not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                await self.aclose()
+                raise
+        self.task = None
+        if task.cancelled():
+            raise asyncio.CancelledError
+        exc = task.exception()
+        if exc is not None:
+            raise exc
+
+
 class NextResponse(StreamingResponse[bytes]):
     """
     This is a response object for middleware.
@@ -157,69 +197,86 @@ class NextResponse(StreamingResponse[bytes]):
         iterable: AsyncIterable[bytes],
         status_code: int = 200,
         headers: Optional[Mapping[str, str]] = None,
-        *,
-        _task: Optional["asyncio.Task[None]"] = None,
     ) -> None:
         super().__init__(iterable, status_code, headers)
         self._origin_iterable = iterable
-        self._pipe = iterable if isinstance(iterable, PipeStream) else None
-        self._task = _task
+        self._downstream: Optional[_Downstream] = None
         self._closed = False
         self._stream_iterator: Optional[AsyncIterator[bytes]] = None
         self._closed_iterables: list[object] = []
+        self._closing_iterables: Optional[
+            tuple[Optional["asyncio.Task[Any]"], asyncio.Event]
+        ] = None
+
+    @property
+    def _pipe(self) -> Optional[PipeStream]:
+        return None if self._downstream is None else self._downstream.pipe
+
+    @property
+    def _task(self) -> Optional["asyncio.Task[None]"]:
+        return None if self._downstream is None else self._downstream.task
 
     @property
     def _body_complete(self) -> bool:
-        # An app may send EOF while its final chunk is still buffered.
-        return self._pipe is not None and self._pipe._drained
+        return self._downstream is not None and self._downstream.body_complete
 
     async def render_stream(self) -> AsyncGenerator[bytes, None]:
-        if self._closed:
+        if self._closed or self._stream_iterator is not None:
             return
-        finished = False
+        completed = False
         try:
             iterator = self.iterable.__aiter__()
             self._stream_iterator = iterator
             async for chunk in iterator:
                 yield chunk
-            finished = self._pipe is None or self._body_complete
+            completed = True
         finally:
             self._closed = True
-            if not finished:
+            if not completed:
                 await self.aclose()
+            elif self._downstream is not None and not self._body_complete:
+                await self._aclose(suppress_errors=False)
             else:
-                await self._close_iterables(close_pipe=False)
+                await self._close_iterables()
 
-    async def _close_iterables(self, *, close_pipe: bool) -> None:
+    async def _close_iterables(self) -> None:
+        current = asyncio.current_task()
+        while self._closing_iterables is not None:
+            owner, done = self._closing_iterables
+            if owner is current:
+                return
+            await done.wait()
+
+        done = asyncio.Event()
+        self._closing_iterables = (current, done)
         outer_cancelled = False
         first_error: Optional[BaseException] = None
-        for iterable in (
-            self._stream_iterator,
-            self.iterable,
-            self._origin_iterable,
-        ):
-            if iterable is None:
-                continue
-            if isinstance(iterable, PipeStream) and not close_pipe:
-                continue
-            if any(iterable is closed for closed in self._closed_iterables):
-                continue
-            self._closed_iterables.append(iterable)
-            try:
-                if isinstance(iterable, PipeStream):
-                    iterable.close()
-                else:
+        try:
+            for iterable in (
+                self._stream_iterator,
+                self.iterable,
+                self._origin_iterable,
+            ):
+                if iterable is None or isinstance(iterable, PipeStream):
+                    continue
+                if any(iterable is closed for closed in self._closed_iterables):
+                    continue
+                try:
                     close = getattr(iterable, "aclose", None)
                     if close is not None:
+                        self._closed_iterables.append(iterable)
                         await close()
-            except asyncio.CancelledError:
-                outer_cancelled = True
-            except BaseException as exc:
-                if first_error is None or (
-                    isinstance(first_error, Exception)
-                    and not isinstance(exc, Exception)
-                ):
-                    first_error = exc
+                except asyncio.CancelledError:
+                    outer_cancelled = True
+                except BaseException as exc:
+                    if first_error is None or (
+                        isinstance(first_error, Exception)
+                        and not isinstance(exc, Exception)
+                    ):
+                        first_error = exc
+        finally:
+            self._closing_iterables = None
+            done.set()
         if first_error is not None and not isinstance(first_error, Exception):
             raise first_error
         if outer_cancelled:
@@ -227,63 +284,46 @@ class NextResponse(StreamingResponse[bytes]):
         if first_error is not None:
             raise first_error
 
-    def _close_pipe(self) -> None:
-        if self._pipe is not None and not any(
-            self._pipe is closed for closed in self._closed_iterables
-        ):
-            self._closed_iterables.append(self._pipe)
-            self._pipe.close()
+    def _cancel_downstream(self) -> None:
+        self._closed = True
+        if self._downstream is not None:
+            self._downstream.cancel()
 
     async def aclose(self) -> None:
+        await self._aclose(suppress_errors=True)
+
+    async def _aclose(self, *, suppress_errors: bool) -> None:
         self._closed = True
-        task, self._task = self._task, None
         outer_cancelled = False
-        fatal_error: Optional[BaseException] = None
-        if task is not None:
-            if not task.done():
-                task.cancel()
-            self._close_pipe()
+        error: Optional[BaseException] = None
+        if self._downstream is not None:
             try:
-                await _abort_task(task)
+                await self._downstream.aclose()
             except asyncio.CancelledError:
                 outer_cancelled = True
             except BaseException as exc:
-                fatal_error = exc
+                error = exc
         try:
-            await self._close_iterables(close_pipe=True)
+            await self._close_iterables()
         except asyncio.CancelledError:
             outer_cancelled = True
-        except Exception:
-            pass
+        except Exception as exc:
+            if not suppress_errors and error is None:
+                error = exc
         except BaseException as exc:
-            if fatal_error is None:
-                fatal_error = exc
-        if fatal_error is not None:
-            raise fatal_error
+            if error is None:
+                error = exc
+        if error is not None and not isinstance(error, Exception):
+            raise error
         if outer_cancelled:
             raise asyncio.CancelledError
+        if error is not None:
+            raise error
 
     async def wait(self) -> None:
         """Wait for the downstream application after consuming the response body."""
-        task, self._task = self._task, None
-        if task is None:
-            return
-        if not task.done():
-            done = asyncio.Event()
-            task.add_done_callback(lambda _: done.set())
-            try:
-                await done.wait()
-            except asyncio.CancelledError:
-                if not task.done():
-                    task.cancel()
-                self._close_pipe()
-                await _abort_task(task)
-                raise
-        if task.cancelled():
-            raise asyncio.CancelledError
-        exc = task.exception()
-        if exc is not None:
-            raise exc
+        if self._downstream is not None:
+            await self._downstream.wait()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -307,15 +347,24 @@ class NextResponse(StreamingResponse[bytes]):
         """
         This is a helper method to convert a ASGI application into a NextResponse object.
         """
+        return await cls._from_app(app, request)
+
+    @classmethod
+    async def _from_app(
+        cls,
+        app: ASGIApp,
+        request: NextRequest,
+        *,
+        on_start: Optional[Callable[[_Downstream], None]] = None,
+        on_response: Optional[Callable[[_Downstream, "NextResponse"], None]] = None,
+    ) -> "NextResponse":
         response_started: asyncio.Future[tuple[int, Headers]] = (
             asyncio.get_running_loop().create_future()
         )
         body = PipeStream()
-        body_complete = False
         downstream_scope, sync_scope = _prepare_downstream_scope(request._scope)
 
         async def send(message: Message) -> None:
-            nonlocal body_complete
             if message["type"] == "http.response.start":
                 if response_started.done():
                     raise RuntimeError("ASGI application started the response twice.")
@@ -333,13 +382,12 @@ class NextResponse(StreamingResponse[bytes]):
                     raise RuntimeError(
                         "ASGI application sent body before response start."
                     )
-                if body_complete:
+                if body._eof:
                     raise RuntimeError("ASGI application sent body after response end.")
                 chunk = message.get("body", b"")
                 if chunk:
                     await body.push(chunk)
                 if not message.get("more_body", False):
-                    body_complete = True
                     await body.push_eof()
             else:
                 raise RuntimeError(
@@ -347,28 +395,23 @@ class NextResponse(StreamingResponse[bytes]):
                 )
 
         async def run_app() -> None:
-            nonlocal body_complete
             try:
                 await app(downstream_scope, request._receive, send)
             except asyncio.CancelledError as exc:
-                if not response_started.done():
-                    body.close()
-                    response_started.cancel()
-                elif not body_complete:
+                if response_started.done() and not body._eof:
                     body.set_exception(exc)
                 raise
             except Exception as exc:
                 if not response_started.done():
                     response_started.set_exception(exc)
-                elif not body_complete and not body._closed:
+                elif not body._eof and not body._closed:
                     body.set_exception(exc)
                 else:
                     raise
             except BaseException as exc:
                 if not response_started.done():
-                    body.close()
                     response_started.set_exception(exc)
-                elif not body_complete and not body._closed:
+                elif not body._eof and not body._closed:
                     body.set_exception(exc)
                 raise
             else:
@@ -378,32 +421,50 @@ class NextResponse(StreamingResponse[bytes]):
                             "ASGI application returned without sending 'http.response.start'."
                         )
                     )
-                elif not body_complete:
-                    body_complete = True
+                elif not body._eof:
                     await body.push_eof()
             finally:
-                sync_scope()
+                try:
+                    sync_scope()
+                finally:
+                    if not response_started.done():
+                        response_started.cancel()
 
         task = asyncio.create_task(run_app())
+        downstream = _Downstream(body, task)
+        # Cancellation before run_app first runs skips its finally block.
+        task.add_done_callback(lambda _: response_started.cancel())
         try:
+            if on_start is not None:
+                on_start(downstream)
             status_code, headers = await response_started
+            response = cls(body, status_code, headers)
+            response._downstream = downstream
+            if on_response is not None:
+                on_response(downstream, response)
+            return response
         except BaseException:
             if not response_started.done():
                 response_started.cancel()
-            if not task.done():
-                task.cancel()
-            body.close()
-            await _abort_task(task)
+            await downstream.aclose()
             raise
-        return NextResponse(body, status_code, headers, _task=task)
 
 
-async def _aclose_all(responses: list[NextResponse]) -> None:
+async def _aclose_all(
+    downstreams: list[_Downstream], responses: list[NextResponse]
+) -> None:
+    for downstream in downstreams:
+        downstream.cancel()
+    for response in responses:
+        response._cancel_downstream()
     outer_cancelled = False
     fatal_error: Optional[BaseException] = None
-    for response in responses:
+    for close in [
+        *(downstream.aclose for downstream in downstreams),
+        *(response.aclose for response in responses),
+    ]:
         try:
-            await response.aclose()
+            await close()
         except asyncio.CancelledError:
             outer_cancelled = True
         except BaseException as exc:
@@ -459,23 +520,45 @@ def middleware(
                 await app(scope, receive, send)
                 return
             request = NextRequest(scope, receive, send)
+            in_flight: list[_Downstream] = []
             next_responses: list[NextResponse] = []
+            closing = False
+
+            def on_response(downstream: _Downstream, response: NextResponse) -> None:
+                in_flight.remove(downstream)
+                if closing:
+                    response._closed = True
+                else:
+                    next_responses.append(response)
 
             async def next_call(request: NextRequest) -> NextResponse:
-                next_response = await NextResponse.from_app(app, request)
-                next_responses.append(next_response)
-                return next_response
+                if closing:
+                    raise RuntimeError(
+                        "Cannot call next_call after middleware cleanup started."
+                    )
+                return await NextResponse._from_app(
+                    app, request, on_start=in_flight.append, on_response=on_response
+                )
 
             try:
                 response = await handler(request, next_call)
                 await response(scope, receive, send)
-                for next_response in next_responses:
+                closing = True
+                # Aborting discarded producers may unblock drained producers.
+                await _aclose_all(
+                    list(in_flight),
+                    [
+                        next_response
+                        for next_response in next_responses
+                        if not next_response._body_complete
+                    ],
+                )
+                for next_response in list(next_responses):
                     if next_response._body_complete:
                         await next_response.wait()
-                    else:
-                        await next_response.aclose()
             except BaseException:
-                await _aclose_all(next_responses)
+                closing = True
+                await _aclose_all(list(in_flight), list(next_responses))
                 raise
 
         return asgi
