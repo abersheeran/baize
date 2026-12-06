@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover
         return lambda x: x
 
 
-from .datastructures import Cookie, MutableHeaders
+from .datastructures import Cookie, MutableHeaders, _iter_header_items
 from .exceptions import MalformedRangeHeader, RangeNotSatisfiable
 from .typing import Literal, ServerSentEvent
 
@@ -38,7 +38,9 @@ from .typing import Literal, ServerSentEvent
 @mypyc_attr(allow_interpreted_subclasses=True)
 class BaseResponse:
     def __init__(
-        self, status_code: int = 200, headers: Optional[Mapping[str, str]] = None
+        self,
+        status_code: int = 200,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
     ) -> None:
         self.status_code = status_code
         self.headers = MutableHeaders(headers)
@@ -105,17 +107,18 @@ class BaseResponse:
         """
         Merge `self.headers` and `self.cookies` then returned as a list.
         """
+        items = _iter_header_items(self.headers)
         if as_bytes:
             return [
                 *(
                     (key.encode("latin-1"), value.encode("latin-1"))
-                    for key, value in self.headers.items()
+                    for key, value in items
                 ),
                 *((b"set-cookie", bytes(cookie)) for cookie in self.cookies),
             ]
         else:
             return [
-                *self.headers.items(),
+                *items,
                 *(("set-cookie", str(cookie)) for cookie in self.cookies),
             ]
 

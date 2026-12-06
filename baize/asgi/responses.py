@@ -3,14 +3,17 @@ import asyncio
 import json
 import os
 import stat
+from collections import deque
 from mimetypes import guess_type
 from random import choices as random_choices
 from typing import (
     Any,
     AsyncGenerator,
     AsyncIterable,
+    Deque,
     Dict,
     Generic,
+    Iterable,
     Mapping,
     Optional,
     Sequence,
@@ -28,7 +31,7 @@ from baize.responses import (
     build_bytes_from_sse,
     iri_to_uri,
 )
-from baize.typing import Protocol, Receive, Scope, Send, ServerSentEvent
+from baize.typing import Message, Protocol, Receive, Scope, Send, ServerSentEvent
 
 from .helper import send_http_body, send_http_start
 
@@ -60,7 +63,7 @@ class SmallResponse(Response, abc.ABC, Generic[_ContentType]):
         self,
         content: _ContentType,
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         media_type: Optional[str] = None,
         charset: Optional[str] = None,
     ) -> None:
@@ -109,7 +112,7 @@ class JSONResponse(SmallResponse[Any]):
         self,
         content: Any,
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         **kwargs: Any,
     ) -> None:
         self.json_kwargs: Dict[str, Any] = {
@@ -131,10 +134,158 @@ class RedirectResponse(Response):
         self,
         url: Union[str, URL],
         status_code: int = 307,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
     ) -> None:
         super().__init__(status_code=status_code, headers=headers)
         self.headers["location"] = iri_to_uri(str(url))
+
+
+class _SharedReceive:
+    """
+    Per-request bounded coordinator around an ASGI `receive` callable.
+
+    Serializes underlying `receive()` calls without child tasks so a body reader
+    and any number of disconnect listeners do not race, deadlock, or drop
+    uploaded `http.request` events (including empty `more_body=True` frames).
+
+    Buffers at most 1 non-empty `http.request` chunk, or up to 2 messages when
+    peeking past a single leading empty `body=b"", more_body=True` frame (such
+    as `httpx.ASGITransport` emits on GET). If an application never reads a
+    non-empty or multi-frame upload body, disconnect detection stays bounded
+    rather than draining the upload stream.
+    """
+
+    def __init__(self, receive: Receive) -> None:
+        self._raw = receive
+        self._reading = False
+        self._buffered: Deque[Message] = deque()
+        self._request_eof = False
+        self._disconnected = False
+        self._changed: Optional[asyncio.Event] = None
+
+    def _get_changed(self) -> asyncio.Event:
+        if self._changed is None:
+            self._changed = asyncio.Event()
+        return self._changed
+
+    def _notify(self) -> None:
+        event = self._changed
+        if event is not None:
+            self._changed = None
+            event.set()
+
+    def _can_peek(self) -> bool:
+        if self._request_eof or not self._buffered:
+            return True
+        if len(self._buffered) == 1:
+            first = self._buffered[0]
+            return (
+                first.get("type") == "http.request"
+                and not first.get("body", b"")
+                and bool(first.get("more_body", False))
+            )
+        return False
+
+    async def receive(self) -> Message:
+        while True:
+            if self._buffered:
+                message = self._buffered.popleft()
+                self._notify()
+                return message
+            if self._disconnected:
+                return {"type": "http.disconnect"}
+            if self._reading:
+                await self._get_changed().wait()
+                continue
+            self._reading = True
+            try:
+                message = await self._raw()
+                if message["type"] == "http.disconnect":
+                    self._disconnected = True
+                elif message["type"] == "http.request" and not message.get(
+                    "more_body", False
+                ):
+                    self._request_eof = True
+                return message
+            finally:
+                self._reading = False
+                self._notify()
+
+    async def wait_disconnect(self) -> None:
+        while not self._disconnected:
+            if self._reading or not self._can_peek():
+                await self._get_changed().wait()
+                continue
+            was_eof = self._request_eof
+            self._reading = True
+            try:
+                message = await self._raw()
+                if message["type"] == "http.disconnect":
+                    self._disconnected = True
+                    return
+                if message["type"] == "http.request":
+                    if not message.get("more_body", False):
+                        self._request_eof = True
+                    if not was_eof:
+                        self._buffered.append(message)
+            finally:
+                self._reading = False
+                self._notify()
+            if was_eof:
+                await asyncio.sleep(0)
+
+    async def probe_disconnect(self) -> bool:
+        if self._disconnected:
+            return True
+        if self._reading or not self._can_peek():
+            await asyncio.sleep(0)
+            return self._disconnected
+        was_eof = self._request_eof
+        self._reading = True
+        try:
+            message = await asyncio.wait_for(self._raw(), timeout=0.0000001)
+            if message["type"] == "http.disconnect":
+                self._disconnected = True
+                return True
+            if message["type"] == "http.request":
+                if not message.get("more_body", False):
+                    self._request_eof = True
+                if not was_eof:
+                    self._buffered.append(message)
+            return False
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._reading = False
+            self._notify()
+
+
+def _get_shared_receive(receive: Receive) -> Optional[_SharedReceive]:
+    shared = getattr(receive, "__self__", None)
+    return shared if isinstance(shared, _SharedReceive) else None
+
+
+def _unwrap_receive(receive: Receive) -> Receive:
+    shared = _get_shared_receive(receive)
+    return receive if shared is None else shared._raw
+
+
+def share_receive(receive: Receive) -> Receive:
+    """
+    Wrap an ASGI `receive` callable so a request body reader (such as `Request`)
+    and disconnect listeners (such as `StreamResponse` or `SendEventResponse`)
+    can safely share it within the same request without racing or losing
+    uploaded `http.request` body chunks.
+
+    Idempotent: calling `share_receive()` on an already-wrapped callable returns
+    it unchanged. `@middleware`, `@request_response`, and
+    `NextResponse.from_app()` apply this automatically; raw ASGI apps combining
+    `Request` with streaming responses can call `receive = share_receive(receive)`
+    explicitly.
+    """
+    if _get_shared_receive(receive) is not None:
+        return receive
+    return _SharedReceive(receive).receive
 
 
 class StreamingResponse(Response, abc.ABC, Generic[_ContentType]):
@@ -142,7 +293,7 @@ class StreamingResponse(Response, abc.ABC, Generic[_ContentType]):
         self,
         iterable: AsyncIterable[_ContentType],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
     ) -> None:
         super().__init__(status_code, headers)
         self.iterable = iterable
@@ -154,23 +305,35 @@ class StreamingResponse(Response, abc.ABC, Generic[_ContentType]):
         yield
 
     async def wait_close(self, receive: Receive) -> None:
+        shared = _get_shared_receive(receive)
+        if shared is not None:
+            await shared.wait_disconnect()
+            self._client_closed = True
+            return
         while not self._client_closed:
             message = await receive()
             self._client_closed = message["type"] == "http.disconnect"
+            if not self._client_closed:
+                await asyncio.sleep(0)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self._client_closed = False
         await send_http_start(send, self.status_code, self.list_headers(as_bytes=True))
         wait_close_future = asyncio.ensure_future(self.wait_close(receive))
         generator = self.render_stream()
         try:
             while not self._client_closed:
                 chunk = await generator.asend(None)
+                if self._client_closed:
+                    break
                 await send_http_body(send, chunk, more_body=True)
         except StopAsyncIteration:
             pass
         finally:
             wait_close_future.cancel()
             await generator.aclose()
+            if wait_close_future.done() and not wait_close_future.cancelled():
+                wait_close_future.exception()
 
         return await send_http_body(send)
 
@@ -180,7 +343,7 @@ class StreamResponse(StreamingResponse[bytes]):
         self,
         iterable: AsyncIterable[bytes],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         content_type: str = "application/octet-stream",
     ) -> None:
         super().__init__(iterable, status_code, headers)
@@ -225,17 +388,15 @@ class SendEventResponse(StreamingResponse[ServerSentEvent]):
         self,
         iterable: AsyncIterable[ServerSentEvent],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         *,
         ping_interval: float = 3,
         charset: str = "utf-8",
     ) -> None:
-        if headers:
-            headers = {**self.required_headers, **headers}
-        else:
-            headers = dict(self.required_headers)
-        headers["Content-Type"] += f"; charset={charset}"
         super().__init__(iterable, status_code, headers)
+        for key, value in self.required_headers.items():
+            self.headers.setdefault(key, value)
+        self.headers["Content-Type"] += f"; charset={charset}"
         self.ping_interval = ping_interval
         self.charset = charset
 
@@ -319,7 +480,7 @@ class FileResponse(Response, FileResponseMixin):
     def __init__(
         self,
         filepath: str,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         content_type: Optional[str] = None,
         download_name: Optional[str] = None,
         stat_result: Optional[os.stat_result] = None,
