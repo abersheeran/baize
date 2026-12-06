@@ -68,7 +68,7 @@ class SmallResponse(Response, abc.ABC, Generic[_ContentType]):
         self,
         content: _ContentType,
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         media_type: Optional[str] = None,
         charset: Optional[str] = None,
     ) -> None:
@@ -121,7 +121,7 @@ class JSONResponse(SmallResponse[Any]):
         self,
         content: Any,
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         **kwargs: Any,
     ) -> None:
         self.json_kwargs: Dict[str, Any] = {
@@ -143,7 +143,7 @@ class RedirectResponse(Response):
         self,
         url: Union[str, URL],
         status_code: int = 307,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
     ) -> None:
         super().__init__(status_code=status_code, headers=headers)
         self.headers["location"] = iri_to_uri(str(url))
@@ -154,7 +154,7 @@ class StreamingResponse(Response, abc.ABC, Generic[_ContentType]):
         self,
         iterable: Iterable[_ContentType],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
     ) -> None:
         super().__init__(status_code, headers)
         self.iterable = iterable
@@ -180,7 +180,7 @@ class StreamResponse(StreamingResponse[bytes]):
         self,
         iterable: Iterable[bytes],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         content_type: str = "application/octet-stream",
     ) -> None:
         super().__init__(iterable, status_code, headers)
@@ -223,17 +223,15 @@ class SendEventResponse(StreamingResponse[ServerSentEvent]):
         self,
         iterable: Iterable[ServerSentEvent],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         *,
         ping_interval: float = 3,
         charset: str = "utf-8",
     ) -> None:
-        if headers:
-            headers = {**self.required_headers, **headers}
-        else:
-            headers = dict(self.required_headers)
-        headers["Content-Type"] += f"; charset={charset}"
         super().__init__(iterable, status_code, headers)
+        for key, value in self.required_headers.items():
+            self.headers.setdefault(key, value)
+        self.headers["Content-Type"] += f"; charset={charset}"
         self.ping_interval = ping_interval
         self.charset = charset
 
@@ -290,7 +288,7 @@ class FileResponse(Response, FileResponseMixin):
     def __init__(
         self,
         filepath: str,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         content_type: Optional[str] = None,
         download_name: Optional[str] = None,
         stat_result: Optional[os.stat_result] = None,

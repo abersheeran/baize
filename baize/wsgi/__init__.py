@@ -13,7 +13,7 @@ from baize.wsgi.responses import (
 from baize.wsgi.routing import Hosts, Router, Subpaths
 from baize.wsgi.shortcut import decorator, request_response
 from baize.wsgi.staticfiles import Files, Pages
-from baize.wsgi.middleware import NextRequest, NextResponse, middleware
+from baize.wsgi.middleware import NextRequest, NextResponse, middleware, stream_write
 
 __all__ = [
     "HTTPConnection",
@@ -37,4 +37,5 @@ __all__ = [
     "NextRequest",
     "NextResponse",
     "middleware",
+    "stream_write",
 ]

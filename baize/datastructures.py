@@ -3,6 +3,7 @@ import os
 import re
 import string
 import typing
+from collections.abc import Mapping as AbcMapping
 from tempfile import SpooledTemporaryFile
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
@@ -494,7 +495,173 @@ class QueryParams(MultiMapping[str, str]):
         return f"{class_name}({query_string!r})"
 
 
+def _validate_header_part(value: str, label: str) -> None:
+    if "\n" in value or "\r" in value or "\0" in value:
+        raise ValueError(f"Header {label} must not contain control characters.")
+
+
+def _build_header_dict(
+    items: typing.Iterable[typing.Tuple[str, str]],
+) -> typing.Dict[str, typing.List[str]]:
+    store: typing.Dict[str, typing.List[str]] = {}
+    for key, value in items:
+        key = key.lower()
+        if key == "set-cookie":
+            store.setdefault(key, []).append(value)
+        elif key in store:
+            sep = "; " if key == "cookie" else ", "
+            store[key] = [f"{store[key][-1]}{sep}{value}"]
+        else:
+            store[key] = [value]
+    return store
+
+
+_READ_HOOKS = ("items", "__iter__", "__getitem__", "keys", "getlist", "get_list")
+
+
+def _method_rank(obj: typing.Any, name: str) -> int:
+    inst_dict = getattr(obj, "__dict__", None)
+    if inst_dict and name in inst_dict:
+        return -1
+    mro = type(obj).__mro__
+    for idx, base in enumerate(mro):
+        if name in base.__dict__:
+            return idx
+    return len(mro)
+
+
+def _has_overridden_hook(obj: typing.Any, method: str) -> bool:
+    rank = _method_rank(obj, method)
+    return any(_method_rank(obj, hook) < rank for hook in _READ_HOOKS)
+
+
+def _has_overridden_method(obj: typing.Any, method: str) -> bool:
+    inst_dict = getattr(obj, "__dict__", None)
+    if inst_dict and method in inst_dict:
+        return True
+    mro = type(obj).__mro__
+    for idx, base in enumerate(mro):
+        if base is AbcMapping:
+            return False
+        if method in base.__dict__:
+            return any(
+                (method in parent.__dict__ or "__getitem__" in parent.__dict__)
+                for parent in mro[idx + 1 :]
+                if parent is not AbcMapping
+            )
+    return False
+
+
+def _iter_mapping_keys(headers: typing.Any) -> typing.List[typing.Any]:
+    keys_fn = getattr(headers, "keys", None)
+    if callable(keys_fn) and (
+        _has_overridden_method(headers, "keys")
+        or _method_rank(headers, "keys") < _method_rank(headers, "__iter__")
+    ):
+        return list(dict.fromkeys(keys_fn()))
+    return list(dict.fromkeys(headers))
+
+
+def _use_mapping_scalar_lookup(other: typing.Any) -> bool:
+    if (
+        type(other) is dict
+        or not isinstance(other, typing.Mapping)
+        or isinstance(other, Headers)
+    ):
+        return False
+    if _has_overridden_method(other, "items") or _has_overridden_method(
+        other, "multi_items"
+    ):
+        return False
+    getitem_rank = _method_rank(other, "__getitem__")
+    for name in ("getlist", "get_list"):
+        if (
+            callable(getattr(other, name, None))
+            and _method_rank(other, name) < getitem_rank
+        ):
+            return False
+    return True
+
+
+def _iter_header_items(
+    headers: typing.Any,
+) -> typing.Iterable[typing.Tuple[str, str]]:
+    cls = type(headers)
+    if cls is Headers or cls is MutableHeaders:
+        return headers.multi_items()
+    if cls is dict:
+        return headers.items()
+
+    multi_items = getattr(headers, "multi_items", None)
+    if callable(multi_items) and (
+        (
+            _has_overridden_method(headers, "multi_items")
+            and not (
+                _has_overridden_method(headers, "items")
+                and _method_rank(headers, "items")
+                < _method_rank(headers, "multi_items")
+            )
+        )
+        or not _has_overridden_hook(headers, "multi_items")
+    ):
+        return typing.cast(typing.Iterable[typing.Tuple[str, str]], multi_items())
+
+    items_fn = getattr(headers, "items", None)
+    if callable(items_fn) and (
+        _has_overridden_method(headers, "items")
+        or not _has_overridden_hook(headers, "items")
+    ):
+        return typing.cast(typing.Iterable[typing.Tuple[str, str]], items_fn())
+
+    keys: typing.Optional[typing.List[typing.Any]] = None
+    keys_fn = getattr(headers, "keys", None)
+    if isinstance(headers, typing.Mapping):
+        keys = _iter_mapping_keys(headers)
+    elif callable(keys_fn) and (
+        _has_overridden_method(headers, "keys")
+        or _method_rank(headers, "keys") <= _method_rank(headers, "__iter__")
+        or _method_rank(headers, "__getitem__") < _method_rank(headers, "__iter__")
+    ):
+        keys = list(dict.fromkeys(keys_fn()))
+
+    if keys is not None:
+        getitem_rank = _method_rank(headers, "__getitem__")
+        items_rank = _method_rank(headers, "items")
+        for name in ("getlist", "get_list"):
+            getter = getattr(headers, name, None)
+            if callable(getter):
+                rank = _method_rank(headers, name)
+                if rank <= getitem_rank and rank <= items_rank:
+                    return [
+                        (key, value) for key in keys for value in (getter(key) or ())
+                    ]
+        return [(key, headers[key]) for key in keys]
+
+    return typing.cast(typing.Iterable[typing.Tuple[str, str]], headers)
+
+
 class Headers(typing.Mapping[str, str]):
+    """
+    Case-insensitive HTTP headers mapping.
+
+    Duplicate headers are combined according to HTTP semantics (`"; "` for
+    `Cookie`, `", "` for other combinable headers), except `Set-Cookie` which
+    is stored as distinct entries. Scalar lookup (`headers[key]`) returns the
+    last value (consistent with `MultiMapping`); use `getlist(key)` or
+    `multi_items()` to read all `Set-Cookie` values.
+
+    Subclasses overriding `items()` have their explicit output respected
+    verbatim without bypassing inherited `items()` filters or re-expanding
+    omitted `Set-Cookie` entries (on third-party header containers whose
+    `items()` does not delegate to `__iter__()` / `__getitem__()`, derived
+    classes should override `items()` or `multi_items()` consistently rather
+    than mixing separate read-hook overrides across MRO layers). Override
+    `multi_items()` (or `getlist()` / `__iter__()` without overriding `items()`
+    or `__getitem__()`) to emit customized multi-value headers; read-side
+    transforms in `getlist()` are not written back to raw storage by
+    `MutableHeaders.append("set-cookie", ...)`.
+    """
+
     __slots__ = ("_dict",)
 
     def __init__(
@@ -506,27 +673,23 @@ class Headers(typing.Mapping[str, str]):
             ]
         ] = None,
     ) -> None:
-        store: typing.Dict[str, str] = {}
-        items: typing.Iterable[typing.Tuple[str, str]]
-        if isinstance(headers, typing.Mapping):
-            items = typing.cast(
-                typing.Iterable[typing.Tuple[str, str]], headers.items()
-            )
-        elif headers is None:
-            items = ()
-        else:
-            items = headers
-        for key, value in items:
-            key = key.lower()
-            if key in store:
-                store[key] = f"{store[key]}, {value}"
-            else:
-                store[key] = value
-
-        self._dict = store
+        self._dict = (
+            {} if headers is None else _build_header_dict(_iter_header_items(headers))
+        )
 
     def __getitem__(self, key: str) -> str:
-        return self._dict[key.lower()]
+        return self._dict[key.lower()][-1]
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        if type(self).__getitem__ is Headers.__getitem__:
+            return key.lower() in self._dict
+        try:
+            self[key]
+        except KeyError:
+            return False
+        return True
 
     def __iter__(self) -> typing.Iterator[str]:
         return self._dict.__iter__()
@@ -534,24 +697,96 @@ class Headers(typing.Mapping[str, str]):
     def __len__(self) -> int:
         return self._dict.__len__()
 
+    def getlist(self, key: str) -> typing.List[str]:
+        return list(self._dict.get(key.lower(), ()))
+
+    def multi_items(self) -> typing.List[typing.Tuple[str, str]]:
+        return [(key, value) for key, values in self._dict.items() for value in values]
+
+    def __eq__(self, other: typing.Any) -> bool:
+        if isinstance(other, Headers):
+            self_dict = (
+                self._dict
+                if type(self) in (Headers, MutableHeaders)
+                else _build_header_dict(_iter_header_items(self))
+            )
+            other_dict = (
+                other._dict
+                if type(other) in (Headers, MutableHeaders)
+                else _build_header_dict(_iter_header_items(other))
+            )
+            return self_dict == other_dict
+        return super().__eq__(other)
+
 
 class MutableHeaders(Headers, typing.MutableMapping[str, str]):
     __slots__ = Headers.__slots__
 
     def __setitem__(self, key: str, value: str) -> None:
-        if "\n" in key or "\r" in key or "\0" in key:
-            raise ValueError("Header names must not contain control characters.")
-        if "\n" in value or "\r" in value or "\0" in value:
-            raise ValueError("Header values must not contain control characters.")
-        self._dict[key.lower()] = value
+        _validate_header_part(key, "names")
+        _validate_header_part(value, "values")
+        self._dict[key.lower()] = [value]
 
     def __delitem__(self, key: str) -> None:
         del self._dict[key.lower()]
 
+    def clear(self) -> None:
+        if type(self) is MutableHeaders:
+            self._dict.clear()
+            return
+        super().clear()
+
     def append(self, key: str, value: str) -> None:
-        if key in self:
-            self[key] = f"{self[key]}, {value}"
+        normalized = key.lower()
+        if normalized == "set-cookie":
+            existing = list(self._dict.get(normalized, ())) if key in self else []
+            if (
+                existing
+                and (
+                    type(self).getlist is not Headers.getlist
+                    or "getlist" in getattr(self, "__dict__", ())
+                )
+                and not self.getlist(key)
+            ):
+                existing = []
+            self[key] = value
+            if existing and normalized in self._dict:
+                self._dict[normalized] = [*existing, *self._dict[normalized]]
+        elif key in self:
+            sep = "; " if normalized == "cookie" else ", "
+            self[key] = f"{self[key]}{sep}{value}"
         else:
+            self[key] = value
+
+    def update(self, *args: typing.Any, **kwargs: str) -> None:
+        if len(args) > 1:
+            raise TypeError(f"update expected at most 1 arguments, got {len(args)}")
+        if args:
+            other = args[0]
+            if other is not self:
+                set_cookies: typing.List[str] = []
+                if _use_mapping_scalar_lookup(other):
+                    has_set_cookie = False
+                    for key in _iter_mapping_keys(other):
+                        if key.lower() == "set-cookie":
+                            has_set_cookie = True
+                        else:
+                            self[key] = other[key]
+                    if has_set_cookie:
+                        for key, value in _iter_header_items(other):
+                            if key.lower() == "set-cookie":
+                                set_cookies.append(value)
+                else:
+                    for key, value in _iter_header_items(other):
+                        if key.lower() == "set-cookie":
+                            set_cookies.append(value)
+                        else:
+                            self[key] = value
+                if set_cookies:
+                    self["set-cookie"] = set_cookies[0]
+                    for value in set_cookies[1:]:
+                        self.append("set-cookie", value)
+        for key, value in kwargs.items():
             self[key] = value
 
 

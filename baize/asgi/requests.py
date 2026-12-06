@@ -18,6 +18,7 @@ from baize.typing import Receive, Scope, Send
 from baize.utils import cached_property
 
 from .helper import empty_receive, empty_send
+from .responses import _get_shared_receive, _unwrap_receive
 
 
 class ClientDisconnect(Exception):
@@ -56,7 +57,7 @@ class HTTPConnection(Mapping[str, Any], MoreInfoFromHeaderMixin):
         return (
             self._scope == other._scope
             and self._send == other._send
-            and self._receive == other._receive
+            and _unwrap_receive(self._receive) == _unwrap_receive(other._receive)
         )
 
     @cached_property
@@ -225,9 +226,13 @@ class Request(HTTPConnection):
         The method used to determine whether the connection is interrupted.
         """
         if not self._is_disconnected:
-            try:
-                message = await asyncio.wait_for(self._receive(), timeout=0.0000001)
-                self._is_disconnected = message.get("type") == "http.disconnect"
-            except asyncio.TimeoutError:
-                pass
+            shared = _get_shared_receive(self._receive)
+            if shared is not None:
+                self._is_disconnected = await shared.probe_disconnect()
+            else:
+                try:
+                    message = await asyncio.wait_for(self._receive(), timeout=0.0000001)
+                    self._is_disconnected = message.get("type") == "http.disconnect"
+                except asyncio.TimeoutError:
+                    pass
         return self._is_disconnected

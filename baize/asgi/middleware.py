@@ -6,16 +6,17 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterable,
     Mapping,
     MutableMapping,
 )
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from ..datastructures import Headers
 from ..typing import ASGIApp, Message, Receive, Scope, Send
 from .helper import send_http_body, send_http_start
 from .requests import Request
-from .responses import Response, StreamingResponse
+from .responses import Response, StreamingResponse, share_receive
 
 
 class PipeStream(AsyncIterator[bytes]):
@@ -196,7 +197,7 @@ class NextResponse(StreamingResponse[bytes]):
         self,
         iterable: AsyncIterable[bytes],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[tuple[str, str]]]] = None,
     ) -> None:
         super().__init__(iterable, status_code, headers)
         self._origin_iterable = iterable
@@ -363,6 +364,8 @@ class NextResponse(StreamingResponse[bytes]):
         )
         body = PipeStream()
         downstream_scope, sync_scope = _prepare_downstream_scope(request._scope)
+        downstream_receive = share_receive(request._receive)
+        request._receive = downstream_receive
 
         async def send(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -396,7 +399,7 @@ class NextResponse(StreamingResponse[bytes]):
 
         async def run_app() -> None:
             try:
-                await app(downstream_scope, request._receive, send)
+                await app(downstream_scope, downstream_receive, send)
             except asyncio.CancelledError as exc:
                 if response_started.done() and not body._eof:
                     body.set_exception(exc)
@@ -519,6 +522,7 @@ def middleware(
             if scope["type"] != "http":
                 await app(scope, receive, send)
                 return
+            receive = share_receive(receive)
             request = NextRequest(scope, receive, send)
             in_flight: list[_Downstream] = []
             next_responses: list[NextResponse] = []
