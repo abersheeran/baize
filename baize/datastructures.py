@@ -3,7 +3,11 @@ import os
 import re
 import string
 import typing
-from collections.abc import Mapping as AbcMapping
+from collections.abc import (
+    Iterable as AbcIterable,
+    Mapping as AbcMapping,
+    MutableMapping as AbcMutableMapping,
+)
 from tempfile import SpooledTemporaryFile
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
@@ -516,71 +520,37 @@ def _build_header_dict(
     return store
 
 
-_READ_HOOKS = ("items", "__iter__", "__getitem__", "keys", "getlist", "get_list")
+_ABSTRACT_BASES = (AbcMapping, AbcMutableMapping, AbcIterable, object)
+_READ_METHODS = (
+    "multi_items",
+    "items",
+    "__iter__",
+    "__getitem__",
+    "keys",
+    "getlist",
+    "get_list",
+)
 
 
-def _method_rank(obj: typing.Any, name: str) -> int:
+def _subclass_read_overrides(obj: typing.Any) -> typing.Dict[str, int]:
+    """Return read hooks overridden above the object's base container class."""
+    mro = [
+        base
+        for base in type(obj).__mro__
+        if base not in _ABSTRACT_BASES
+        and any(name in base.__dict__ for name in _READ_METHODS)
+    ]
+    overrides: typing.Dict[str, int] = {}
     inst_dict = getattr(obj, "__dict__", None)
-    if inst_dict and name in inst_dict:
-        return -1
-    mro = type(obj).__mro__
-    for idx, base in enumerate(mro):
-        if name in base.__dict__:
-            return idx
-    return len(mro)
-
-
-def _has_overridden_hook(obj: typing.Any, method: str) -> bool:
-    rank = _method_rank(obj, method)
-    return any(_method_rank(obj, hook) < rank for hook in _READ_HOOKS)
-
-
-def _has_overridden_method(obj: typing.Any, method: str) -> bool:
-    inst_dict = getattr(obj, "__dict__", None)
-    if inst_dict and method in inst_dict:
-        return True
-    mro = type(obj).__mro__
-    for idx, base in enumerate(mro):
-        if base is AbcMapping:
-            return False
-        if method in base.__dict__:
-            return any(
-                (method in parent.__dict__ or "__getitem__" in parent.__dict__)
-                for parent in mro[idx + 1 :]
-                if parent is not AbcMapping
-            )
-    return False
-
-
-def _iter_mapping_keys(headers: typing.Any) -> typing.List[typing.Any]:
-    keys_fn = getattr(headers, "keys", None)
-    if callable(keys_fn) and (
-        _has_overridden_method(headers, "keys")
-        or _method_rank(headers, "keys") < _method_rank(headers, "__iter__")
-    ):
-        return list(dict.fromkeys(keys_fn()))
-    return list(dict.fromkeys(headers))
-
-
-def _use_mapping_scalar_lookup(other: typing.Any) -> bool:
-    if (
-        type(other) is dict
-        or not isinstance(other, typing.Mapping)
-        or isinstance(other, Headers)
-    ):
-        return False
-    if _has_overridden_method(other, "items") or _has_overridden_method(
-        other, "multi_items"
-    ):
-        return False
-    getitem_rank = _method_rank(other, "__getitem__")
-    for name in ("getlist", "get_list"):
-        if (
-            callable(getattr(other, name, None))
-            and _method_rank(other, name) < getitem_rank
-        ):
-            return False
-    return True
+    if inst_dict:
+        for name in _READ_METHODS:
+            if name in inst_dict:
+                overrides[name] = -1
+    for idx, base in enumerate(mro[:-1]):
+        for name in _READ_METHODS:
+            if name in base.__dict__ and name not in overrides:
+                overrides[name] = idx
+    return overrides
 
 
 def _iter_header_items(
@@ -593,73 +563,66 @@ def _iter_header_items(
         return headers.items()
 
     multi_items = getattr(headers, "multi_items", None)
-    if callable(multi_items) and (
-        (
-            _has_overridden_method(headers, "multi_items")
-            and not (
-                _has_overridden_method(headers, "items")
-                and _method_rank(headers, "items")
-                < _method_rank(headers, "multi_items")
-            )
-        )
-        or not _has_overridden_hook(headers, "multi_items")
-    ):
-        return typing.cast(typing.Iterable[typing.Tuple[str, str]], multi_items())
-
     items_fn = getattr(headers, "items", None)
-    if callable(items_fn) and (
-        _has_overridden_method(headers, "items")
-        or not _has_overridden_hook(headers, "items")
-    ):
-        return typing.cast(typing.Iterable[typing.Tuple[str, str]], items_fn())
-
-    keys: typing.Optional[typing.List[typing.Any]] = None
     keys_fn = getattr(headers, "keys", None)
-    if isinstance(headers, typing.Mapping):
-        keys = _iter_mapping_keys(headers)
-    elif callable(keys_fn) and (
-        _has_overridden_method(headers, "keys")
-        or _method_rank(headers, "keys") <= _method_rank(headers, "__iter__")
-        or _method_rank(headers, "__getitem__") < _method_rank(headers, "__iter__")
+    has_keys_lookup = callable(keys_fn) and hasattr(headers, "__getitem__")
+    if not (
+        isinstance(headers, AbcMapping)
+        or callable(multi_items)
+        or callable(items_fn)
+        or has_keys_lookup
     ):
-        keys = list(dict.fromkeys(keys_fn()))
+        return typing.cast(typing.Iterable[typing.Tuple[str, str]], headers)
 
-    if keys is not None:
-        getitem_rank = _method_rank(headers, "__getitem__")
-        items_rank = _method_rank(headers, "items")
-        for name in ("getlist", "get_list"):
-            getter = getattr(headers, name, None)
-            if callable(getter):
-                rank = _method_rank(headers, name)
-                if rank <= getitem_rank and rank <= items_rank:
-                    return [
-                        (key, value) for key in keys for value in (getter(key) or ())
-                    ]
-        return [(key, headers[key]) for key in keys]
+    overrides = _subclass_read_overrides(headers)
+    if not overrides:
+        if callable(multi_items):
+            return typing.cast(typing.Iterable[typing.Tuple[str, str]], multi_items())
+        if callable(items_fn):
+            return typing.cast(typing.Iterable[typing.Tuple[str, str]], items_fn())
+        assert callable(keys_fn)
+        return [(key, headers[key]) for key in dict.fromkeys(keys_fn())]
 
-    return typing.cast(typing.Iterable[typing.Tuple[str, str]], headers)
+    # Subclass overrode read hook(s): never bypass them via base items()/multi_items().
+    if "multi_items" in overrides or "items" in overrides:
+        max_rank = len(cls.__mro__)
+        fn = (
+            headers.multi_items
+            if overrides.get("multi_items", max_rank) < overrides.get("items", max_rank)
+            else headers.items
+        )
+        return typing.cast(typing.Iterable[typing.Tuple[str, str]], fn())
+
+    if not isinstance(headers, AbcMapping) and not any(
+        name in overrides for name in ("keys", "__getitem__", "getlist", "get_list")
+    ):
+        return typing.cast(typing.Iterable[typing.Tuple[str, str]], headers)
+
+    keys = list(
+        dict.fromkeys(
+            headers.keys()
+            if ("keys" in overrides or not isinstance(headers, AbcMapping))
+            else iter(headers)
+        )
+    )
+    gi_rank = overrides.get("__getitem__")
+    for name in ("getlist", "get_list"):
+        getter = getattr(headers, name, None)
+        if callable(getter) and (
+            gi_rank is None or (name in overrides and overrides[name] <= gi_rank)
+        ):
+            return [(key, value) for key in keys for value in (getter(key) or ())]
+    return [(key, headers[key]) for key in keys]
 
 
 class Headers(typing.Mapping[str, str]):
     """
     Case-insensitive HTTP headers mapping.
 
-    Duplicate headers are combined according to HTTP semantics (`"; "` for
-    `Cookie`, `", "` for other combinable headers), except `Set-Cookie` which
-    is stored as distinct entries. Scalar lookup (`headers[key]`) returns the
-    last value (consistent with `MultiMapping`); use `getlist(key)` or
+    Duplicate headers are combined with HTTP separators (`"; "` for `Cookie`,
+    `", "` for others), except `Set-Cookie` which is preserved as separate
+    entries. Scalar lookup returns the last value; use `getlist(key)` or
     `multi_items()` to read all `Set-Cookie` values.
-
-    Subclasses overriding `items()` have their explicit output respected
-    verbatim without bypassing inherited `items()` filters or re-expanding
-    omitted `Set-Cookie` entries (on third-party header containers whose
-    `items()` does not delegate to `__iter__()` / `__getitem__()`, derived
-    classes should override `items()` or `multi_items()` consistently rather
-    than mixing separate read-hook overrides across MRO layers). Override
-    `multi_items()` (or `getlist()` / `__iter__()` without overriding `items()`
-    or `__getitem__()`) to emit customized multi-value headers; read-side
-    transforms in `getlist()` are not written back to raw storage by
-    `MutableHeaders.append("set-cookie", ...)`.
     """
 
     __slots__ = ("_dict",)
@@ -765,9 +728,20 @@ class MutableHeaders(Headers, typing.MutableMapping[str, str]):
             other = args[0]
             if other is not self:
                 set_cookies: typing.List[str] = []
-                if _use_mapping_scalar_lookup(other):
+                overrides = (
+                    _subclass_read_overrides(other)
+                    if isinstance(other, AbcMapping)
+                    and type(other) is not dict
+                    and not isinstance(other, Headers)
+                    else None
+                )
+                if overrides is not None and not any(
+                    name in overrides
+                    for name in ("items", "multi_items", "getlist", "get_list")
+                ):
                     has_set_cookie = False
-                    for key in _iter_mapping_keys(other):
+                    keys = other.keys() if "keys" in overrides else other
+                    for key in dict.fromkeys(keys):
                         if key.lower() == "set-cookie":
                             has_set_cookie = True
                         else:

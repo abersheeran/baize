@@ -90,86 +90,42 @@ jobs:
           WHEEL_PLAT_NAME: ${{ matrix.wheel-plat-name }}
         run: |
           python - <<'PY'
-          import os
-          import pathlib
-          import re
-          import subprocess
-          import tempfile
-          import zipfile
+          import os, pathlib, re, subprocess, tempfile, zipfile
 
-          def parse_version(value):
-              parts = [int(part) for part in value.split(".")]
-              return tuple((parts + [0, 0])[:3])
+          def ver(s):
+              return tuple((int(p) for p in s.split("."))) + (0, 0)
 
-          expected_plat = os.environ["WHEEL_PLAT_NAME"]
-          expected_target = parse_version(os.environ["MACOSX_DEPLOYMENT_TARGET"])
-          wheels = list(pathlib.Path("dist").glob("*.whl"))
-          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
-          wheel = wheels[0]
-          assert wheel.name.endswith(f"-{expected_plat}.whl"), (
-              f"Unexpected wheel filename: {wheel.name}"
-          )
-
-          with zipfile.ZipFile(wheel) as zf:
-              wheel_meta_name = next(
-                  name for name in zf.namelist() if name.endswith("/WHEEL")
-              )
-              wheel_meta = zf.read(wheel_meta_name).decode("utf-8")
-              print(f"Wheel: {wheel.name}")
-              print(wheel_meta.strip())
-              tags = [
-                  line.split(":", 1)[1].strip()
-                  for line in wheel_meta.splitlines()
-                  if line.startswith("Tag:")
-              ]
-              assert tags and all(tag.endswith(f"-{expected_plat}") for tag in tags), (
-                  f"Unexpected WHEEL tags: {tags}"
-              )
-
-              so_members = [name for name in zf.namelist() if name.endswith(".so")]
-              assert so_members, "No compiled .so extensions found in wheel"
-
-              with tempfile.TemporaryDirectory() as tmpdir:
-                  for member in so_members:
-                      extracted = pathlib.Path(zf.extract(member, tmpdir))
-                      archs = subprocess.check_output(
-                          ["lipo", "-archs", str(extracted)], text=True
-                      ).strip()
-                      assert archs == "x86_64", f"{member}: unexpected archs {archs!r}"
-
-                      load_cmds = subprocess.check_output(
-                          ["otool", "-l", str(extracted)], text=True
+          plat = os.environ["WHEEL_PLAT_NAME"]
+          target = ver(os.environ["MACOSX_DEPLOYMENT_TARGET"])[:3]
+          (wheel,) = pathlib.Path("dist").glob("*.whl")
+          assert wheel.name.endswith(f"-{plat}.whl"), wheel.name
+          with zipfile.ZipFile(wheel) as zf, tempfile.TemporaryDirectory() as tmp:
+              meta = zf.read(next(n for n in zf.namelist() if n.endswith("/WHEEL"))).decode()
+              tags = [l.split(":", 1)[1].strip() for l in meta.splitlines() if l.startswith("Tag:")]
+              assert tags and all(t.endswith(f"-{plat}") for t in tags), tags
+              sos = [n for n in zf.namelist() if n.endswith(".so")]
+              assert sos, "No compiled .so extensions found"
+              for name in sos:
+                  path = zf.extract(name, tmp)
+                  archs = subprocess.check_output(["lipo", "-archs", path], text=True).strip()
+                  assert archs == "x86_64", f"{name}: {archs}"
+                  blocks = subprocess.check_output(["otool", "-l", path], text=True).split("Load command ")
+                  minos = [
+                      m.group(1)
+                      for b in blocks
+                      for cmd, pat in (
+                          ("LC_BUILD_VERSION", r"\bminos\s+([0-9.]+)"),
+                          ("LC_VERSION_MIN_MACOSX", r"\bversion\s+([0-9.]+)"),
                       )
-                      versions = []
-                      for block in load_cmds.split("Load command "):
-                          if "cmd LC_BUILD_VERSION" in block:
-                              match = re.search(r"\bminos\s+([0-9]+(?:\.[0-9]+)*)", block)
-                              if match:
-                                  versions.append(("LC_BUILD_VERSION", match.group(1)))
-                          elif "cmd LC_VERSION_MIN_MACOSX" in block:
-                              match = re.search(r"\bversion\s+([0-9]+(?:\.[0-9]+)*)", block)
-                              if match:
-                                  versions.append(("LC_VERSION_MIN_MACOSX", match.group(1)))
-                      assert versions, f"{member}: missing macOS min version load command"
-                      for cmd_name, ver_str in versions:
-                          assert parse_version(ver_str) <= expected_target, (
-                              f"{member}: {cmd_name} minos {ver_str} exceeds {expected_target}"
-                          )
-
-                      deps = [
-                          line.strip().split(" ", 1)[0]
-                          for line in subprocess.check_output(
-                              ["otool", "-L", str(extracted)], text=True
-                          ).splitlines()[1:]
-                          if line.strip()
-                      ]
-                      unexpected_deps = [
-                          dep for dep in deps if dep != "/usr/lib/libSystem.B.dylib"
-                      ]
-                      assert not unexpected_deps, (
-                          f"{member}: unexpected dynamic deps {unexpected_deps}"
-                      )
-                      print(f"OK {member}: arch={archs}, versions={versions}, deps={deps}")
+                      if f"cmd {cmd}" in b and (m := re.search(pat, b))
+                  ]
+                  assert minos and all(ver(v)[:3] <= target for v in minos), f"{name}: {minos}"
+                  deps = [
+                      l.strip().split(" ", 1)[0]
+                      for l in subprocess.check_output(["otool", "-L", path], text=True).splitlines()[1:]
+                      if l.strip()
+                  ]
+                  assert all(d == "/usr/lib/libSystem.B.dylib" for d in deps), f"{name}: {deps}"
           PY
 
   publish:

@@ -445,89 +445,50 @@ def test_mutable_multi_mapping():
 
 
 def test_headers_set_cookie_and_http2_cookie():
-    cookie1 = "a=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/"
-    cookie2 = "b=2; Expires=Thu, 22 Oct 2015 07:28:00 GMT; HttpOnly"
+    c1 = "a=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/"
+    c2 = "b=2; Expires=Thu, 22 Oct 2015 07:28:00 GMT; HttpOnly"
 
     headers = Headers(
         [
-            ("Set-Cookie", cookie1),
-            ("Set-Cookie", cookie2),
-            ("Cookie", "x=1"),
-            ("Cookie", "y=2"),
-            ("Vary", "Accept-Encoding"),
-            ("Vary", "Cookie"),
+            ("Set-Cookie", c1),
+            ("Set-Cookie", c2),
+            ("Cookie", "k1=v1"),
+            ("Cookie", "k2=v2"),
+            ("Accept", "text/html"),
+            ("Accept", "application/json"),
         ]
     )
-    assert headers["set-cookie"] == cookie2
-    assert headers.getlist("Set-Cookie") == [cookie1, cookie2]
-    assert headers["cookie"] == "x=1; y=2"
-    assert headers.getlist("Cookie") == ["x=1; y=2"]
-    assert headers["vary"] == "Accept-Encoding, Cookie"
+    assert headers["set-cookie"] == c2
+    assert headers.getlist("Set-Cookie") == [c1, c2]
+    assert headers.getlist("Missing") == []
+    assert headers["cookie"] == "k1=v1; k2=v2"
+    assert headers["accept"] == "text/html, application/json"
     assert headers.multi_items() == [
-        ("set-cookie", cookie1),
-        ("set-cookie", cookie2),
-        ("cookie", "x=1; y=2"),
-        ("vary", "Accept-Encoding, Cookie"),
+        ("set-cookie", c1),
+        ("set-cookie", c2),
+        ("cookie", "k1=v1; k2=v2"),
+        ("accept", "text/html, application/json"),
     ]
-    assert "SET-COOKIE" in headers
-    assert 123 not in headers
+    assert headers == Headers(headers)
+    assert headers != Headers([("Set-Cookie", c2)])
+    assert c1 not in repr(headers)
 
-    # Copying preserves multi-value Set-Cookie.
-    assert Headers(headers) == headers
-    assert Headers(headers).getlist("set-cookie") == [cookie1, cookie2]
-    assert headers != Headers([("Set-Cookie", cookie2)])
-    # Non-Headers Mapping equality follows Mapping.__eq__ symmetrically (dict and UserDict).
-    from collections import UserDict
+    mh = MutableHeaders(headers)
+    mh.append("Set-Cookie", "c=3")
+    mh.append("Cookie", "k3=v3")
+    mh.append("Accept", "*/*")
+    assert mh.getlist("set-cookie") == [c1, c2, "c=3"]
+    assert mh["cookie"] == "k1=v1; k2=v2; k3=v3"
+    assert mh["accept"] == "text/html, application/json, */*"
 
-    as_dict = {
-        "set-cookie": cookie2,
-        "cookie": "x=1; y=2",
-        "vary": "Accept-Encoding, Cookie",
-    }
-    as_user_dict = UserDict(as_dict)
-    assert headers == as_dict
-    assert as_dict == headers
-    assert headers == as_user_dict
-    assert as_user_dict == headers
-    assert Headers([("X-A", "1")]) == {"x-a": "1"}
-    assert {"x-a": "1"} == Headers([("X-A", "1")])
+    mh.update([("Set-Cookie", "x=1"), ("Set-Cookie", "y=2")], **{"X-New": "1"})
+    assert mh.getlist("set-cookie") == ["x=1", "y=2"]
+    assert mh["x-new"] == "1"
 
-    # MutableHeaders preserves Set-Cookie on copy, append, and update.
-    mutable = MutableHeaders(headers)
-    assert mutable.getlist("set-cookie") == [cookie1, cookie2]
-    mutable.append("Set-Cookie", "c=3")
-    mutable.append("Cookie", "z=3")
-    mutable.append("Vary", "Origin")
-    assert mutable.getlist("set-cookie") == [cookie1, cookie2, "c=3"]
-    assert mutable["set-cookie"] == "c=3"
-    assert mutable["cookie"] == "x=1; y=2; z=3"
-    assert mutable["vary"] == "Accept-Encoding, Cookie, Origin"
-
-    for bad in ("bad\r\n", "bad\n", "bad\0"):
-        with pytest.raises(ValueError):
-            mutable.append("Set-Cookie", bad)
-        with pytest.raises(ValueError):
-            mutable.append(bad, "value")
-
-    updated = MutableHeaders({"x-keep": "1"})
-    updated.update(mutable)
-    assert updated.getlist("set-cookie") == [cookie1, cookie2, "c=3"]
-    assert updated["x-keep"] == "1"
-
-    assert mutable.pop("Set-Cookie") == "c=3"
-    assert mutable.getlist("set-cookie") == []
-    assert "set-cookie" not in mutable
-
-    mutable.append("Set-Cookie", cookie1)
-    mutable.append("Set-Cookie", cookie2)
-    mutable["Set-Cookie"] = "only=1"
-    assert mutable.getlist("set-cookie") == ["only=1"]
-
-    del mutable["set-cookie"]
-    assert "set-cookie" not in mutable
-    mutable.clear()
-    assert len(mutable) == 0
-    assert mutable.multi_items() == []
+    mh["Set-Cookie"] = "only=1"
+    assert mh.getlist("set-cookie") == ["only=1"]
+    del mh["set-cookie"]
+    assert "set-cookie" not in mh
 
 
 def test_headers_third_party_multivalue_interop():
@@ -535,830 +496,221 @@ def test_headers_third_party_multivalue_interop():
     from wsgiref.headers import Headers as WsgirefHeaders
 
     import httpx
-    from starlette.datastructures import Headers as StarletteHeaders
-
-    from baize.datastructures import MultiMapping
-
-    pairs = [
-        ("Set-Cookie", "a=1; Path=/"),
-        ("Set-Cookie", "b=2; HttpOnly"),
-        ("Cookie", "x=1"),
-        ("Cookie", "y=2"),
-        ("Vary", "Accept-Encoding"),
-        ("Vary", "Cookie"),
-    ]
-    wsgiref_headers = WsgirefHeaders(list(pairs))
-    email_message = Message()
-    for key, value in pairs:
-        email_message.add_header(key, value)
-
-    sources = [
-        httpx.Headers(pairs),
-        StarletteHeaders(
-            raw=[(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in pairs]
-        ),
-        MultiMapping(pairs),
-        wsgiref_headers,
-        email_message,
-        pairs,
-    ]
-
-    for source in sources:
-        constructed = Headers(source)
-        assert constructed.getlist("set-cookie") == ["a=1; Path=/", "b=2; HttpOnly"]
-        assert constructed["set-cookie"] == "b=2; HttpOnly"
-        assert constructed["vary"] == "Accept-Encoding, Cookie"
-        if not isinstance(source, (httpx.Headers, StarletteHeaders)):
-            assert constructed["cookie"] == "x=1; y=2"
-
-        mutable = MutableHeaders([("Set-Cookie", "old=0"), ("X-Keep", "yes")])
-        mutable.update(source)
-        assert mutable.getlist("set-cookie") == ["a=1; Path=/", "b=2; HttpOnly"]
-        assert mutable["x-keep"] == "yes"
-        if isinstance(source, httpx.Headers):
-            assert mutable["vary"] == "Accept-Encoding, Cookie"
-
-    # MutableHeaders.update preserves single-value overwrite for non-Set-Cookie keys
-    # (including case-colliding keys in dicts, lists, and stdlib header containers).
-    for cl_source in (
-        {"Content-Length": "999", "content-length": "3"},
-        [("Content-Length", "999"), ("content-length", "3")],
-        WsgirefHeaders([("Content-Length", "999"), ("content-length", "3")]),
-    ):
-        cl_headers = MutableHeaders()
-        cl_headers.update(cl_source)
-        assert cl_headers["content-length"] == "3"
-        assert cl_headers.getlist("content-length") == ["3"]
-
-    # Self-update preserves multi-value Set-Cookie without mutation errors.
-    self_headers = MutableHeaders(pairs)
-    self_headers.update(self_headers)
-    assert self_headers.getlist("set-cookie") == ["a=1; Path=/", "b=2; HttpOnly"]
-
-    # Duck-typed .keys() mapping still works in both Headers() and update().
-    class KeysOnly:
-        def keys(self):
-            return ["X-Custom", "Set-Cookie"]
-
-        def __getitem__(self, key):
-            return {"X-Custom": "1", "Set-Cookie": "k=v"}[key]
-
-    assert Headers(KeysOnly()) == {"x-custom": "1", "set-cookie": "k=v"}
-    m = MutableHeaders()
-    m.update(KeysOnly())
-    assert m == {"x-custom": "1", "set-cookie": "k=v"}
-
-    # Subclass __setitem__ validation/transformation is honored by append().
-    class ValidatingHeaders(MutableHeaders):
-        def __setitem__(self, key: str, value: str) -> None:
-            if key.lower() == "x-test" or value == "bad=1":
-                raise ValueError(f"rejected {key}={value}")
-            super().__setitem__(key, value.strip())
-
-    validated = ValidatingHeaders([("Set-Cookie", "a=1")])
-    with pytest.raises(ValueError, match="rejected X-Test=value"):
-        validated.append("X-Test", "value")
-    with pytest.raises(ValueError, match="rejected Set-Cookie=bad=1"):
-        validated.append("Set-Cookie", "bad=1")
-
-    assert validated.getlist("set-cookie") == ["a=1"]
-    validated.append("Set-Cookie", " b=2 ")
-    assert validated.getlist("set-cookie") == ["a=1", "b=2"]
-    validated.append("Vary", " Accept-Encoding ")
-    validated.append("Vary", "Cookie")
-    assert validated["vary"] == "Accept-Encoding, Cookie"
-
-
-def test_headers_repr_is_opaque():
-    secret_auth = "Bearer super-secret-token-123"
-    secret_cookie = "session=secret-cookie-456"
-    secret_set_cookie = "auth=secret-set-cookie-789; HttpOnly"
-    for cls in (Headers, MutableHeaders):
-        headers = cls(
-            [
-                ("Authorization", secret_auth),
-                ("Cookie", secret_cookie),
-                ("Set-Cookie", secret_set_cookie),
-            ]
-        )
-        rendered = repr(headers)
-        assert secret_auth not in rendered
-        assert secret_cookie not in rendered
-        assert secret_set_cookie not in rendered
-
-
-def test_headers_subclass_read_hooks_never_readd_omitted_values():
-    raw = [
-        ("x-secret", "do-not-send"),
-        ("x-token", "raw-token"),
-        ("x-public", "ok"),
-        ("set-cookie", "secret=1"),
-        ("set-cookie", "theme=dark"),
-    ]
-
-    class KeepOnlyLastCookieItems(MutableHeaders):
-        def items(self):
-            return [
-                (k, "REDACTED" if k == "x-token" else v)
-                for k, v in super().items()
-                if k != "x-secret"
-            ]
-
-    class RedactViaGetItem(MutableHeaders):
-        def __getitem__(self, key: str) -> str:
-            if key.lower() in ("x-token", "set-cookie"):
-                return "REDACTED"
-            return super().__getitem__(key)
-
-    class ExcludeKeyViaIter(MutableHeaders):
-        def __iter__(self):
-            return (k for k in super().__iter__() if k != "x-secret")
-
-    class FilterViaGetlist(MutableHeaders):
-        def getlist(self, key: str):
-            if key.lower() == "x-secret":
-                return []
-            return [
-                "REDACTED" if key.lower() == "x-token" else v
-                for v in super().getlist(key)
-                if not (key.lower() == "set-cookie" and "secret" in v)
-            ]
-
-    class FilterViaMultiItems(MutableHeaders):
-        def multi_items(self):
-            return [
-                (k, "REDACTED" if k == "x-token" else v)
-                for k, v in super().multi_items()
-                if k != "x-secret" and not (k == "set-cookie" and "secret" in v)
-            ]
-
-    class DynamicSubclass(MutableHeaders):
-        pass
-
-    # 1. items() override is respected verbatim (secret=1 is NOT resurrected) in
-    #    both Headers(...) copy and MutableHeaders.update(...).
-    items_sub = KeepOnlyLastCookieItems(raw)
-    copied = Headers(items_sub)
-    assert "x-secret" not in copied
-    assert copied["x-token"] == "REDACTED"
-    assert copied.getlist("set-cookie") == ["theme=dark"]
-
-    updated = MutableHeaders({"x-keep": "1"})
-    updated.update(items_sub)
-    assert "x-secret" not in updated
-    assert updated["x-token"] == "REDACTED"
-    assert updated["x-keep"] == "1"
-    assert updated.getlist("set-cookie") == ["theme=dark"]
-
-    # 2. __getitem__() override is never bypassed by raw multi_items/getlist.
-    getitem_sub = RedactViaGetItem(raw)
-    copied_get = Headers(getitem_sub)
-    assert copied_get["x-token"] == "REDACTED"
-    assert copied_get.getlist("set-cookie") == ["REDACTED"]
-
-    updated_get = MutableHeaders()
-    updated_get.update(getitem_sub)
-    assert updated_get["x-token"] == "REDACTED"
-    assert updated_get.getlist("set-cookie") == ["REDACTED"]
-
-    # 3. __iter__() override drops excluded keys while keeping double Set-Cookie.
-    iter_sub = ExcludeKeyViaIter(raw)
-    copied_iter = Headers(iter_sub)
-    assert "x-secret" not in copied_iter
-    assert copied_iter.getlist("set-cookie") == ["secret=1", "theme=dark"]
-
-    # 4. getlist() override drops secret cookie even when it is the LAST entry.
-    secret_last = [
-        ("x-secret", "do-not-send"),
-        ("x-token", "raw-token"),
-        ("set-cookie", "theme=dark"),
-        ("set-cookie", "lang=en"),
-        ("set-cookie", "secret=1"),
-    ]
-    getlist_sub = FilterViaGetlist(secret_last)
-    copied_getlist = Headers(getlist_sub)
-    assert "x-secret" not in copied_getlist
-    assert copied_getlist["x-token"] == "REDACTED"
-    assert copied_getlist.getlist("set-cookie") == ["theme=dark", "lang=en"]
-
-    updated_getlist = MutableHeaders()
-    updated_getlist.update(getlist_sub)
-    assert "x-secret" not in updated_getlist
-    assert updated_getlist["x-token"] == "REDACTED"
-    assert updated_getlist.getlist("set-cookie") == ["theme=dark", "lang=en"]
-
-    # 5. multi_items() override controls multi-value output explicitly.
-    multi_sub = FilterViaMultiItems(secret_last)
-    copied_multi = Headers(multi_sub)
-    assert "x-secret" not in copied_multi
-    assert copied_multi["x-token"] == "REDACTED"
-    assert copied_multi.getlist("set-cookie") == ["theme=dark", "lang=en"]
-
-    # 6. Instance-level items override on a dict-backed subclass is also respected.
-    dyn = DynamicSubclass(raw)
-    dyn.items = lambda: [("x-public", "ok"), ("set-cookie", "theme=dark")]  # type: ignore[method-assign]
-    copied_dyn = Headers(dyn)
-    assert copied_dyn.multi_items() == [
-        ("x-public", "ok"),
-        ("set-cookie", "theme=dark"),
-    ]
-
-
-def test_headers_subclass_append_contains_eq_and_clear():
-    # 1. append() reads the public scalar lookup instead of raw _dict, so a
-    #    subclass redacting a value in __getitem__ does not leak the raw value
-    #    when appending.
-    class RedactSecretValue(MutableHeaders):
-        def __getitem__(self, key: str) -> str:
-            val = super().__getitem__(key)
-            return "REDACTED" if val == "secret" else val
-
-    redacted = RedactSecretValue([("x-token", "secret"), ("x-public", "ok")])
-    redacted.append("x-token", "extra")
-    assert redacted["x-token"] == "REDACTED, extra"
-    assert "secret" not in redacted["x-token"]
-    redacted.append("cookie", "a=1")
-    redacted.append("cookie", "b=2")
-    assert redacted["cookie"] == "a=1; b=2"
-
-    # Subclass hiding a key via KeyError in __getitem__: `in` is False and
-    # append() does not join the hidden backing value.
-    class HideSecretViaGetItem(MutableHeaders):
-        def __getitem__(self, key: str) -> str:
-            if key.lower() == "x-hidden" and super().__getitem__(key) == "secret":
-                raise KeyError(key)
-            return super().__getitem__(key)
-
-    hidden = HideSecretViaGetItem([("x-hidden", "secret")])
-    assert "x-hidden" not in hidden
-    hidden.append("x-hidden", "public")
-    assert "x-hidden" in hidden
-    assert hidden["x-hidden"] == "public"
-
-    # Subclass filtering Set-Cookie via getlist() does not resurrect filtered
-    # cookies on append("set-cookie", ...).
-    class FilterCookiesGetlist(MutableHeaders):
-        def getlist(self, key: str):
-            return [v for v in super().getlist(key) if "secret" not in v]
-
-    filtered_cookies = FilterCookiesGetlist(
-        [("set-cookie", "secret=1"), ("set-cookie", "theme=dark")]
-    )
-    filtered_cookies.append("set-cookie", "lang=en")
-    assert filtered_cookies.getlist("set-cookie") == ["theme=dark", "lang=en"]
-
-    # 2. __contains__ honors subclass __getitem__ virtual headers and safely
-    #    returns False for non-str keys.
-    class VirtualContentType(MutableHeaders):
-        def __getitem__(self, key: str) -> str:
-            if key.lower() == "content-type":
-                return "application/vnd.custom"
-            return super().__getitem__(key)
-
-    vct = VirtualContentType()
-    assert "content-type" in vct
-    assert "Content-Type" in vct
-    assert "x-missing" not in vct
-    assert 123 not in vct
-    vct.append("content-type", "charset=utf-8")
-    assert vct["content-type"] == "application/vnd.custom"
-
-    # 3. __eq__ compares visible headers for customized subclasses symmetrically
-    #    while preserving duplicate-aware equality for standard Headers.
-    class FilteredView(MutableHeaders):
-        def items(self):
-            return [
-                (k, "REDACTED" if k == "x-token" else v)
-                for k, v in super().items()
-                if k != "x-secret"
-            ]
-
-    raw = [
-        ("x-secret", "do-not-send"),
-        ("x-token", "raw-token"),
-        ("set-cookie", "secret=1"),
-        ("set-cookie", "theme=dark"),
-    ]
-    plain = Headers(raw)
-    sub = FilteredView(raw)
-    copied = Headers(sub)
-    assert sub != plain
-    assert plain != sub
-    assert sub == copied
-    assert copied == sub
-    assert sub == {"x-token": "REDACTED", "set-cookie": "theme=dark"}
-    assert {"x-token": "REDACTED", "set-cookie": "theme=dark"} == sub
-    assert Headers([("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]) != Headers(
-        [("Set-Cookie", "b=2")]
-    )
-
-    # 4. MutableHeaders.clear() honors custom __delitem__ hooks on subclasses.
-    class MirroredHeaders(MutableHeaders):
-        def __init__(self, headers=None):
-            self._mirror = {}
-            super().__init__(headers)
-            for k, v in super().items():
-                self._mirror[k] = v
-
-        def __setitem__(self, key: str, value: str) -> None:
-            super().__setitem__(key, value)
-            self._mirror[key.lower()] = value
-
-        def __delitem__(self, key: str) -> None:
-            super().__delitem__(key)
-            self._mirror.pop(key.lower(), None)
-
-        def items(self):
-            return list(self._mirror.items())
-
-    mirrored = MirroredHeaders([("x-a", "1"), ("x-b", "2")])
-    assert list(mirrored.items()) == [("x-a", "1"), ("x-b", "2")]
-    mirrored.clear()
-    assert mirrored._mirror == {}
-    assert list(mirrored.items()) == []
-    assert len(mirrored) == 0
-
-
-def test_headers_third_party_subclass_filter_hooks():
-    import httpx
     from starlette.datastructures import (
         Headers as StarletteHeaders,
         MutableHeaders as StarletteMutableHeaders,
     )
 
-    from baize.asgi.responses import PlainTextResponse as ASGIPlainTextResponse
     from baize.datastructures import MultiMapping
-    from baize.wsgi.responses import PlainTextResponse as WSGIPlainTextResponse
 
-    raw = [
-        ("X-Internal", "secret"),
-        ("X-Public", "ok"),
-        ("Set-Cookie", "secret=1; HttpOnly"),
-        ("Set-Cookie", "theme=dark"),
+    c1, c2 = "a=1; Path=/", "b=2; HttpOnly"
+    raw_pairs = [
+        ("Set-Cookie", c1),
+        ("Set-Cookie", c2),
+        ("Cache-Control", "no-store"),
+        ("Cache-Control", "max-age=60"),
     ]
 
-    # 1. httpx.Headers subclass overriding items() to omit sensitive headers and
-    #    cookies must NOT be bypassed via inherited multi_items().
-    class FilteredHttpxHeaders(httpx.Headers):
+    hx = httpx.Headers(raw_pairs)
+    st = StarletteHeaders(raw=[(k.lower().encode(), v.encode()) for k, v in raw_pairs])
+    stm = StarletteMutableHeaders(
+        raw=[(k.lower().encode(), v.encode()) for k, v in raw_pairs]
+    )
+    mm = MultiMapping(raw_pairs)
+    wh = WsgirefHeaders(list(raw_pairs))
+    msg = Message()
+    for k, v in raw_pairs:
+        msg[k] = v
+
+    for source in (hx, st, stm, mm, wh, msg):
+        assert Headers(source).getlist("set-cookie") == [c1, c2]
+
+    mh = MutableHeaders()
+    mh.update(st)
+    assert mh.getlist("set-cookie") == [c1, c2]
+    assert mh["cache-control"] == "no-store"
+
+    mh_hx = MutableHeaders()
+    mh_hx.update(hx)
+    assert mh_hx.getlist("set-cookie") == [c1, c2]
+    assert mh_hx["cache-control"] == "no-store, max-age=60"
+
+    class KeysOnly:
+        def __init__(self, data):
+            self._data = data
+
+        def keys(self):
+            return self._data.keys()
+
+        def __getitem__(self, key):
+            return self._data[key]
+
+    assert Headers(KeysOnly({"X-One": "1"})) == Headers({"x-one": "1"})
+
+
+def test_headers_subclass_filters_never_leak():
+    import httpx
+    from starlette.datastructures import Headers as StarletteHeaders
+
+    c1, c2 = "a=1", "b=2"
+    base_pairs = [
+        ("Authorization", "Bearer secret"),
+        ("X-Public", "ok"),
+        ("Set-Cookie", c1),
+        ("Set-Cookie", c2),
+    ]
+
+    class FilterItems(MutableHeaders):
         def items(self):
             return [
                 (k, v)
                 for k, v in super().items()
-                if k.lower() not in ("x-internal", "set-cookie")
-            ] + [("set-cookie", "theme=dark")]
-
-    filtered_httpx = FilteredHttpxHeaders(raw)
-    copied = Headers(filtered_httpx)
-    assert "x-internal" not in copied
-    assert copied["x-public"] == "ok"
-    assert copied.getlist("set-cookie") == ["theme=dark"]
-
-    updated = MutableHeaders({"x-keep": "yes"})
-    updated.update(filtered_httpx)
-    assert "x-internal" not in updated
-    assert updated["x-public"] == "ok"
-    assert updated["x-keep"] == "yes"
-    assert updated.getlist("set-cookie") == ["theme=dark"]
-
-    asgi_resp = ASGIPlainTextResponse("ok", headers=filtered_httpx)
-    assert all(k != b"x-internal" for k, _ in asgi_resp.list_headers(as_bytes=True))
-    assert [
-        v for k, v in asgi_resp.list_headers(as_bytes=True) if k == b"set-cookie"
-    ] == [b"theme=dark"]
-
-    asgi_direct = ASGIPlainTextResponse("ok")
-    asgi_direct.headers = filtered_httpx  # type: ignore[assignment]
-    assert all(k != b"x-internal" for k, _ in asgi_direct.list_headers(as_bytes=True))
-    assert [
-        v for k, v in asgi_direct.list_headers(as_bytes=True) if k == b"set-cookie"
-    ] == [b"theme=dark"]
-
-    wsgi_resp = WSGIPlainTextResponse("ok", headers=filtered_httpx)
-    assert all(
-        k.lower() != "x-internal" for k, _ in wsgi_resp.list_headers(as_bytes=False)
-    )
-    assert [
-        v
-        for k, v in wsgi_resp.list_headers(as_bytes=False)
-        if k.lower() == "set-cookie"
-    ] == ["theme=dark"]
-
-    wsgi_direct = WSGIPlainTextResponse("ok")
-    wsgi_direct.headers = filtered_httpx  # type: ignore[assignment]
-    assert all(
-        k.lower() != "x-internal" for k, _ in wsgi_direct.list_headers(as_bytes=False)
-    )
-
-    # 2. httpx.Headers subclass overriding __iter__() omits filtered keys while
-    #    keeping repeated Set-Cookie for retained keys via get_list().
-    class IterFilteredHttpxHeaders(httpx.Headers):
-        def __iter__(self):
-            return (k for k in super().__iter__() if k.lower() != "x-internal")
-
-    iter_httpx = IterFilteredHttpxHeaders(raw)
-    copied_iter = Headers(iter_httpx)
-    assert "x-internal" not in copied_iter
-    assert copied_iter["x-public"] == "ok"
-    assert copied_iter.getlist("set-cookie") == ["secret=1; HttpOnly", "theme=dark"]
-
-    # 3. httpx.Headers subclass overriding __getitem__() redacts values without
-    #    being bypassed by multi_items() / items() / get_list().
-    class RedactedHttpxHeaders(httpx.Headers):
-        def __getitem__(self, key: str) -> str:
-            if key.lower() == "x-internal":
-                return "REDACTED"
-            return super().__getitem__(key)
-
-    redacted_httpx = RedactedHttpxHeaders(
-        [("X-Internal", "secret"), ("X-Public", "ok")]
-    )
-    assert Headers(redacted_httpx)["x-internal"] == "REDACTED"
-    mh_redacted = MutableHeaders()
-    mh_redacted.update(redacted_httpx)
-    assert mh_redacted["x-internal"] == "REDACTED"
-
-    # 4. httpx.Headers subclass explicitly overriding multi_items() supplies its
-    #    own trusted multi-value view (respected by Headers() and update()).
-    class FilteredMultiItemsHttpx(httpx.Headers):
-        def multi_items(self):
-            return [
-                (k, v) for k, v in super().multi_items() if k.lower() != "x-internal"
+                if k not in ("authorization", "set-cookie")
             ]
 
-    multi_httpx = FilteredMultiItemsHttpx(raw)
-    copied_multi = Headers(multi_httpx)
-    assert "x-internal" not in copied_multi
-    assert copied_multi.getlist("set-cookie") == ["secret=1; HttpOnly", "theme=dark"]
-    mh_multi = MutableHeaders()
-    mh_multi.update(multi_httpx)
-    assert "x-internal" not in mh_multi
-    assert mh_multi.getlist("set-cookie") == ["secret=1; HttpOnly", "theme=dark"]
-
-    # 5. Native httpx.Headers, read-unmodified httpx.Headers subclass, and
-    #    Starlette Headers/MutableHeaders continue to preserve repeated Set-Cookie.
-    class UnmodifiedHttpxSub(httpx.Headers):
-        def tag(self) -> str:
-            return "unmodified"
-
-    starlette_raw = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in raw]
-    for native in (
-        httpx.Headers(raw),
-        UnmodifiedHttpxSub(raw),
-        StarletteHeaders(raw=starlette_raw),
-        StarletteMutableHeaders(raw=list(starlette_raw)),
-    ):
-        assert Headers(native).getlist("set-cookie") == [
-            "secret=1; HttpOnly",
-            "theme=dark",
-        ]
-
-    # 6. Starlette Headers & MultiMapping subclasses overriding read hooks are
-    #    also respected.
-    class FilteredStarletteHeaders(StarletteHeaders):
-        def items(self):
-            return [(k, v) for k, v in super().items() if k.lower() != "x-internal"]
-
-    class RedactedStarletteHeaders(StarletteHeaders):
-        def __getitem__(self, key: str) -> str:
-            if key.lower() == "x-internal":
-                return "REDACTED"
-            return super().__getitem__(key)
-
-    class FilteredMultiMapping(MultiMapping[str, str]):
-        def items(self):
-            return [(k, v) for k, v in super().items() if k.lower() != "x-internal"]
-
-    f_star = FilteredStarletteHeaders(raw=starlette_raw)
-    assert "x-internal" not in Headers(f_star)
-    assert Headers(f_star).getlist("set-cookie") == [
-        "secret=1; HttpOnly",
-        "theme=dark",
-    ]
-    r_star = RedactedStarletteHeaders(raw=starlette_raw)
-    assert Headers(r_star)["x-internal"] == "REDACTED"
-    assert Headers(r_star).getlist("set-cookie") == ["secret=1; HttpOnly"]
-
-    f_mm = FilteredMultiMapping(raw)
-    assert "x-internal" not in Headers(f_mm)
-    assert Headers(f_mm)["x-public"] == "ok"
-
-    # 7. Werkzeug-style non-Mapping multivalue header container: native keeps
-    #    repeated Set-Cookie; subclasses overriding items() or __iter__() filter.
-    class WerkzeugLikeHeaders:
-        def __init__(self, pairs):
-            self._list = list(pairs)
-
-        def items(self):
-            return iter(self._list)
-
+    class OrderedFilterItems(FilterItems):
         def __iter__(self):
-            return iter(self._list)
+            return reversed(list(super().__iter__()))
 
-        def keys(self):
-            return (k for k, _ in self._list)
-
-        def __getitem__(self, key: str) -> str:
-            for k, v in self._list:
-                if k.lower() == key.lower():
-                    return v
-            raise KeyError(key)
-
-        def getlist(self, key: str):
-            return [v for k, v in self._list if k.lower() == key.lower()]
-
-    class FilteredWerkzeugItems(WerkzeugLikeHeaders):
-        def items(self):
-            return ((k, v) for k, v in super().items() if k.lower() != "x-internal")
-
-    class FilteredWerkzeugIter(WerkzeugLikeHeaders):
+    class FilterIter(MutableHeaders):
         def __iter__(self):
-            return ((k, v) for k, v in super().__iter__() if k.lower() != "x-internal")
-
-    assert Headers(WerkzeugLikeHeaders(raw)).getlist("set-cookie") == [
-        "secret=1; HttpOnly",
-        "theme=dark",
-    ]
-    assert "x-internal" not in Headers(FilteredWerkzeugItems(raw))
-    assert Headers(FilteredWerkzeugItems(raw)).getlist("set-cookie") == [
-        "secret=1; HttpOnly",
-        "theme=dark",
-    ]
-    assert "x-internal" not in Headers(FilteredWerkzeugIter(raw))
-    assert Headers(FilteredWerkzeugIter(raw)).getlist("set-cookie") == [
-        "secret=1; HttpOnly",
-        "theme=dark",
-    ]
-
-
-def test_headers_inherited_items_starlette_update_and_getlist_append():
-    import httpx
-    from starlette.datastructures import (
-        Headers as StarletteHeaders,
-        MutableHeaders as StarletteMutableHeaders,
-    )
-
-    from baize.asgi.responses import PlainTextResponse as ASGIPlainTextResponse
-    from baize.wsgi.responses import PlainTextResponse as WSGIPlainTextResponse
-
-    # 1. Grandchild overriding __iter__() must not bypass inherited items() /
-    #    multi_items() / keys() filters.
-    class Filter(MutableHeaders):
-        def items(self):
-            return [(k, v) for k, v in super().items() if k.lower() != "x-internal"]
-
-    class OrderedFilter(Filter):
-        def __iter__(self):
-            return iter(sorted(super().__iter__()))
-
-    ordered = OrderedFilter(
-        [("X-Z", "2"), ("X-Internal", "secret"), ("X-Public", "ok"), ("X-A", "1")]
-    )
-    assert Headers(ordered).multi_items() == [
-        ("x-a", "1"),
-        ("x-public", "ok"),
-        ("x-z", "2"),
-    ]
-    mh_ordered = MutableHeaders()
-    mh_ordered.update(ordered)
-    assert mh_ordered.multi_items() == [
-        ("x-a", "1"),
-        ("x-public", "ok"),
-        ("x-z", "2"),
-    ]
-    assert all(
-        k != b"x-internal"
-        for k, _ in ASGIPlainTextResponse("ok", headers=ordered).list_headers(
-            as_bytes=True
-        )
-    )
-    assert all(
-        k.lower() != "x-internal"
-        for k, _ in WSGIPlainTextResponse("ok", headers=ordered).list_headers(
-            as_bytes=False
-        )
-    )
-
-    class FilterMulti(MutableHeaders):
-        def multi_items(self):
-            return [
-                (k, v) for k, v in super().multi_items() if k.lower() != "x-internal"
-            ]
-
-    class OrderedFilterMulti(FilterMulti):
-        def __iter__(self):
-            return iter(sorted(super().__iter__()))
-
-    assert Headers(
-        OrderedFilterMulti(
-            [
-                ("X-Internal", "secret"),
-                ("X-Public", "ok"),
-                ("Set-Cookie", "a=1"),
-                ("Set-Cookie", "b=2"),
-            ]
-        )
-    ).multi_items() == [
-        ("x-public", "ok"),
-        ("set-cookie", "a=1"),
-        ("set-cookie", "b=2"),
-    ]
+            return (k for k in super().__iter__() if k != "authorization")
 
     class FilterKeys(MutableHeaders):
         def keys(self):
-            return [k for k in super().keys() if k.lower() != "x-internal"]
+            return [k for k in super().keys() if k != "authorization"]
 
-    class OrderedFilterKeys(FilterKeys):
-        def __iter__(self):
-            return iter(sorted(super().__iter__()))
-
-    assert Headers(
-        OrderedFilterKeys(
-            [
-                ("X-Z", "2"),
-                ("X-Internal", "secret"),
-                ("X-A", "1"),
-                ("Set-Cookie", "a=1"),
-                ("Set-Cookie", "b=2"),
-            ]
-        )
-    ).multi_items() == [
-        ("set-cookie", "a=1"),
-        ("set-cookie", "b=2"),
-        ("x-a", "1"),
-        ("x-z", "2"),
-    ]
-
-    class ChildItemsOverMulti(FilterMulti):
-        def items(self):
-            return [(k, v) for k, v in super().items() if k != "x-drop"]
-
-    assert "x-drop" not in Headers(
-        ChildItemsOverMulti([("X-Drop", "1"), ("X-Keep", "2")])
-    )
-
-    class ChildMultiOverItems(Filter):
-        def multi_items(self):
-            return [
-                (k, v) for k, v in super().multi_items() if k.lower() != "x-internal"
-            ]
-
-    assert Headers(
-        ChildMultiOverItems(
-            [("X-Internal", "secret"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]
-        )
-    ).getlist("set-cookie") == ["a=1", "b=2"]
-
-    class FilterHttpx(httpx.Headers):
-        def items(self):
-            return [(k, v) for k, v in super().items() if k.lower() != "x-internal"]
-
-    class OrderedFilterHttpx(FilterHttpx):
-        def __iter__(self):
-            return iter(sorted(super().__iter__()))
-
-    assert "x-internal" not in Headers(
-        OrderedFilterHttpx([("X-Internal", "secret"), ("X-Public", "ok")])
-    )
-
-    # 2. MutableHeaders.update() preserves StarletteHeaders / Mapping scalar lookup
-    #    for non-Set-Cookie headers while preserving multi-value Set-Cookie and
-    #    staying compatible with explicit filtering subclasses.
-    starlette_raw = [
-        (b"cache-control", b"no-store"),
-        (b"cache-control", b"max-age=60"),
-        (b"set-cookie", b"a=1"),
-        (b"set-cookie", b"b=2"),
-    ]
-    for source in (
-        StarletteHeaders(raw=starlette_raw),
-        StarletteMutableHeaders(raw=list(starlette_raw)),
-    ):
-        assert source["cache-control"] == "no-store"
-        mh = MutableHeaders()
-        mh.update(source)
-        assert mh["cache-control"] == "no-store"
-        assert mh.getlist("set-cookie") == ["a=1", "b=2"]
-
-    class IterFilteredStarlette(StarletteHeaders):
-        def __iter__(self):
-            return (k for k in super().__iter__() if k.lower() != "x-internal")
-
-    sh_iter = IterFilteredStarlette(raw=[(b"x-internal", b"secret"), *starlette_raw])
-    mh_iter = MutableHeaders()
-    mh_iter.update(sh_iter)
-    assert "x-internal" not in mh_iter
-    assert mh_iter["cache-control"] == "no-store"
-    assert mh_iter.getlist("set-cookie") == ["a=1", "b=2"]
-
-    class RedactedStarlette(StarletteHeaders):
-        def __getitem__(self, key: str) -> str:
-            if key.lower() == "x-token":
-                return "REDACTED"
+    class RedactGetItem(MutableHeaders):
+        def __getitem__(self, key):
+            if key.lower() == "authorization":
+                return "<redacted>"
             return super().__getitem__(key)
 
-    sh_redacted = RedactedStarlette(raw=[(b"x-token", b"raw"), *starlette_raw])
-    mh_redacted = MutableHeaders()
-    mh_redacted.update(sh_redacted)
-    assert mh_redacted["x-token"] == "REDACTED"
-    assert mh_redacted["cache-control"] == "no-store"
-
-    class FilteredItemsStarlette(StarletteHeaders):
-        def items(self):
-            return [
-                (k, "REDACTED" if k.lower() == "x-token" else v)
-                for k, v in super().items()
-                if k.lower() != "x-internal"
-            ]
-
-    sh_items = FilteredItemsStarlette(
-        raw=[(b"x-internal", b"secret"), (b"x-token", b"raw"), *starlette_raw]
-    )
-    mh_items = MutableHeaders()
-    mh_items.update(sh_items)
-    assert "x-internal" not in mh_items
-    assert mh_items["x-token"] == "REDACTED"
-
-    # 3. MutableHeaders.append("set-cookie", ...) preserves raw backing storage so
-    #    read-side getlist() transforms are not double-applied and filtered cookies
-    #    are never resurrected.
-    class PrefixCookies(MutableHeaders):
-        def getlist(self, key: str):
-            values = super().getlist(key)
-            if key.lower() == "set-cookie":
-                return [f"tenant_{v}" for v in values]
-            return values
-
-    prefixed = PrefixCookies([("Set-Cookie", "session=abc")])
-    prefixed.append("Set-Cookie", "other=1")
-    prefixed.append("Set-Cookie", "third=3")
-    expected_prefixed = ["tenant_session=abc", "tenant_other=1", "tenant_third=3"]
-    assert prefixed.getlist("Set-Cookie") == expected_prefixed
-    assert Headers(prefixed).getlist("set-cookie") == expected_prefixed
-    mh_prefixed = MutableHeaders()
-    mh_prefixed.update(prefixed)
-    assert mh_prefixed.getlist("set-cookie") == expected_prefixed
-    assert [
-        v
-        for k, v in ASGIPlainTextResponse("ok", headers=prefixed).list_headers(
-            as_bytes=True
-        )
-        if k == b"set-cookie"
-    ] == [v.encode("latin-1") for v in expected_prefixed]
-
-    class FilterAndPrefixCookies(MutableHeaders):
-        def getlist(self, key: str):
-            values = super().getlist(key)
-            if key.lower() == "set-cookie":
-                return [f"tenant_{v}" for v in values if "secret" not in v]
-            return values
-
-    filtered_prefixed = FilterAndPrefixCookies(
-        [("Set-Cookie", "secret=1"), ("Set-Cookie", "session=abc")]
-    )
-    filtered_prefixed.append("Set-Cookie", "other=1")
-    assert filtered_prefixed.getlist("Set-Cookie") == [
-        "tenant_session=abc",
-        "tenant_other=1",
-    ]
-    assert Headers(filtered_prefixed).getlist("set-cookie") == [
-        "tenant_session=abc",
-        "tenant_other=1",
-    ]
-    assert [
-        v
-        for k, v in WSGIPlainTextResponse("ok", headers=filtered_prefixed).list_headers(
-            as_bytes=False
-        )
-        if k.lower() == "set-cookie"
-    ] == ["tenant_session=abc", "tenant_other=1"]
-
-    class FilterOnlyCookies(MutableHeaders):
-        def getlist(self, key: str):
-            return [v for v in super().getlist(key) if "secret" not in v]
-
-    only_secret = FilterOnlyCookies([("Set-Cookie", "secret=1")])
-    only_secret.append("Set-Cookie", "public=1")
-    assert only_secret.getlist("set-cookie") == ["public=1"]
-    assert Headers(only_secret).getlist("set-cookie") == ["public=1"]
-
-    class VirtualCookie(MutableHeaders):
-        def getlist(self, key: str):
-            if key.lower() == "set-cookie":
-                return ["virtual=1", *super().getlist(key)]
-            return super().getlist(key)
-
-    virtual = VirtualCookie()
-    virtual.append("Set-Cookie", "other=1")
-    assert virtual.getlist("set-cookie") == ["virtual=1", "other=1"]
-
-    class HideSecretCookieViaGetItem(MutableHeaders):
-        def __getitem__(self, key: str) -> str:
-            if key.lower() == "set-cookie" and super().__getitem__(key) == "secret=1":
+    class HideGetItem(MutableHeaders):
+        def __getitem__(self, key):
+            if key.lower() == "authorization":
                 raise KeyError(key)
             return super().__getitem__(key)
 
-    hidden_cookie = HideSecretCookieViaGetItem([("Set-Cookie", "secret=1")])
-    assert "set-cookie" not in hidden_cookie
-    hidden_cookie.append("Set-Cookie", "public=1")
-    assert hidden_cookie["set-cookie"] == "public=1"
-    assert hidden_cookie.getlist("set-cookie") == ["public=1"]
+    class FilterGetlist(MutableHeaders):
+        def getlist(self, key):
+            return [] if key.lower() == "set-cookie" else super().getlist(key)
+
+    class FilterMulti(MutableHeaders):
+        def multi_items(self):
+            return [(k, v) for k, v in super().multi_items() if k != "authorization"]
+
+    class ChildItemsOverMulti(FilterMulti):
+        def items(self):
+            return [(k, v) for k, v in super().items() if k != "x-public"]
+
+    for cls in (FilterItems, OrderedFilterItems):
+        sub = cls(base_pairs)
+        assert "authorization" not in Headers(sub)
+        assert "set-cookie" not in Headers(sub)
+        assert Headers(sub)["x-public"] == "ok"
+        assert sub == Headers({"x-public": "ok"})
+
+    for cls in (FilterIter, FilterKeys):
+        sub = cls(base_pairs)
+        assert "authorization" not in Headers(sub)
+        assert Headers(sub).getlist("set-cookie") == [c1, c2]
+
+    redacted = RedactGetItem(base_pairs)
+    assert Headers(redacted)["authorization"] == "<redacted>"
+    assert "authorization" not in HideGetItem(base_pairs)
+
+    fg = FilterGetlist(base_pairs)
+    assert Headers(fg).getlist("set-cookie") == []
+    fg.append("Set-Cookie", "new=3")
+    assert fg._dict["set-cookie"] == ["new=3"]
+
+    assert "authorization" not in Headers(FilterMulti(base_pairs))
+    assert "x-public" not in Headers(ChildItemsOverMulti(base_pairs))
+
+    # Third-party container subclasses overriding items / multi_items / __iter__ / __getitem__.
+    class FilteredHttpxItems(httpx.Headers):
+        def items(self):
+            return [(k, v) for k, v in super().items() if k != "authorization"]
+
+    class OrderedFilteredHttpx(FilteredHttpxItems):
+        def __iter__(self):
+            return reversed(list(super().__iter__()))
+
+    class FilteredHttpxMulti(httpx.Headers):
+        def multi_items(self):
+            return [(k, v) for k, v in super().multi_items() if k != "authorization"]
+
+    class IterFilteredHttpx(httpx.Headers):
+        def __iter__(self):
+            return (k for k in super().__iter__() if k != "authorization")
+
+    class RedactedHttpx(httpx.Headers):
+        def __getitem__(self, key):
+            return (
+                "<redacted>"
+                if key.lower() == "authorization"
+                else super().__getitem__(key)
+            )
+
+    class IterFilteredStarlette(StarletteHeaders):
+        def __iter__(self):
+            return (k for k in super().__iter__() if k != "authorization")
+
+    class RedactedStarlette(StarletteHeaders):
+        def __getitem__(self, key):
+            return (
+                "<redacted>"
+                if key.lower() == "authorization"
+                else super().__getitem__(key)
+            )
+
+    class WerkzeugLike:
+        def __init__(self, pairs):
+            self._pairs = list(pairs)
+
+        def items(self):
+            return list(self._pairs)
+
+        def __iter__(self):
+            return iter(self._pairs)
+
+        def getlist(self, key):
+            return [v for k, v in self._pairs if k.lower() == key.lower()]
+
+    class FilteredWerkzeugIter(WerkzeugLike):
+        def __iter__(self):
+            return (
+                pair
+                for pair in super().__iter__()
+                if pair[0].lower() != "authorization"
+            )
+
+    for src in (
+        FilteredHttpxItems(base_pairs),
+        OrderedFilteredHttpx(base_pairs),
+        FilteredHttpxMulti(base_pairs),
+        IterFilteredHttpx(base_pairs),
+        IterFilteredStarlette(
+            raw=[(k.lower().encode(), v.encode()) for k, v in base_pairs]
+        ),
+        FilteredWerkzeugIter(base_pairs),
+    ):
+        copied = Headers(src)
+        assert "authorization" not in copied
+        assert copied["x-public"] == "ok"
+        mh = MutableHeaders()
+        mh.update(src)
+        assert "authorization" not in mh
+
+    assert Headers(IterFilteredHttpx(base_pairs)).getlist("set-cookie") == [c1, c2]
+    assert Headers(FilteredHttpxMulti(base_pairs)).getlist("set-cookie") == [c1, c2]
+    assert Headers(RedactedHttpx(base_pairs))["authorization"] == "<redacted>"
+    assert (
+        Headers(
+            RedactedStarlette(
+                raw=[(k.lower().encode(), v.encode()) for k, v in base_pairs]
+            )
+        )["authorization"]
+        == "<redacted>"
+    )

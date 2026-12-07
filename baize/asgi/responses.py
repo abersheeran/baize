@@ -142,17 +142,11 @@ class RedirectResponse(Response):
 
 class _SharedReceive:
     """
-    Per-request bounded coordinator around an ASGI `receive` callable.
+    Bounded per-request coordinator sharing an ASGI `receive` callable across
+    body readers and disconnect listeners without racing or dropping frames.
 
-    Serializes underlying `receive()` calls without child tasks so a body reader
-    and any number of disconnect listeners do not race, deadlock, or drop
-    uploaded `http.request` events (including empty `more_body=True` frames).
-
-    Buffers at most 1 non-empty `http.request` chunk, or up to 2 messages when
-    peeking past a single leading empty `body=b"", more_body=True` frame (such
-    as `httpx.ASGITransport` emits on GET). If an application never reads a
-    non-empty or multi-frame upload body, disconnect detection stays bounded
-    rather than draining the upload stream.
+    Buffers at most one non-empty `http.request` chunk, or peeks past a single
+    leading empty `body=b"", more_body=True` frame (e.g. `httpx.ASGITransport`).
     """
 
     def __init__(self, receive: Receive) -> None:
@@ -163,16 +157,15 @@ class _SharedReceive:
         self._disconnected = False
         self._changed: Optional[asyncio.Event] = None
 
-    def _get_changed(self) -> asyncio.Event:
+    def _notify(self) -> None:
+        event, self._changed = self._changed, None
+        if event is not None:
+            event.set()
+
+    async def _wait_change(self) -> None:
         if self._changed is None:
             self._changed = asyncio.Event()
-        return self._changed
-
-    def _notify(self) -> None:
-        event = self._changed
-        if event is not None:
-            self._changed = None
-            event.set()
+        await self._changed.wait()
 
     def _can_peek(self) -> bool:
         if self._request_eof or not self._buffered:
@@ -186,6 +179,31 @@ class _SharedReceive:
             )
         return False
 
+    async def _read_raw(
+        self, *, buffer_request: bool, timeout: Optional[float] = None
+    ) -> Optional[Message]:
+        was_eof = self._request_eof
+        self._reading = True
+        try:
+            if timeout is None:
+                message = await self._raw()
+            else:
+                try:
+                    message = await asyncio.wait_for(self._raw(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    return None
+            if message["type"] == "http.disconnect":
+                self._disconnected = True
+            elif message["type"] == "http.request":
+                if not message.get("more_body", False):
+                    self._request_eof = True
+                if buffer_request and not was_eof:
+                    self._buffered.append(message)
+            return message
+        finally:
+            self._reading = False
+            self._notify()
+
     async def receive(self) -> Message:
         while True:
             if self._buffered:
@@ -195,43 +213,20 @@ class _SharedReceive:
             if self._disconnected:
                 return {"type": "http.disconnect"}
             if self._reading:
-                await self._get_changed().wait()
+                await self._wait_change()
                 continue
-            self._reading = True
-            try:
-                message = await self._raw()
-                if message["type"] == "http.disconnect":
-                    self._disconnected = True
-                elif message["type"] == "http.request" and not message.get(
-                    "more_body", False
-                ):
-                    self._request_eof = True
-                return message
-            finally:
-                self._reading = False
-                self._notify()
+            raw_message = await self._read_raw(buffer_request=False)
+            assert raw_message is not None
+            return raw_message
 
     async def wait_disconnect(self) -> None:
         while not self._disconnected:
             if self._reading or not self._can_peek():
-                await self._get_changed().wait()
+                await self._wait_change()
                 continue
             was_eof = self._request_eof
-            self._reading = True
-            try:
-                message = await self._raw()
-                if message["type"] == "http.disconnect":
-                    self._disconnected = True
-                    return
-                if message["type"] == "http.request":
-                    if not message.get("more_body", False):
-                        self._request_eof = True
-                    if not was_eof:
-                        self._buffered.append(message)
-            finally:
-                self._reading = False
-                self._notify()
-            if was_eof:
+            await self._read_raw(buffer_request=True)
+            if not self._disconnected and was_eof:
                 await asyncio.sleep(0)
 
     async def probe_disconnect(self) -> bool:
@@ -240,24 +235,8 @@ class _SharedReceive:
         if self._reading or not self._can_peek():
             await asyncio.sleep(0)
             return self._disconnected
-        was_eof = self._request_eof
-        self._reading = True
-        try:
-            message = await asyncio.wait_for(self._raw(), timeout=0.0000001)
-            if message["type"] == "http.disconnect":
-                self._disconnected = True
-                return True
-            if message["type"] == "http.request":
-                if not message.get("more_body", False):
-                    self._request_eof = True
-                if not was_eof:
-                    self._buffered.append(message)
-            return False
-        except asyncio.TimeoutError:
-            return False
-        finally:
-            self._reading = False
-            self._notify()
+        await self._read_raw(buffer_request=True, timeout=0.0000001)
+        return self._disconnected
 
 
 def _get_shared_receive(receive: Receive) -> Optional[_SharedReceive]:
@@ -272,16 +251,9 @@ def _unwrap_receive(receive: Receive) -> Receive:
 
 def share_receive(receive: Receive) -> Receive:
     """
-    Wrap an ASGI `receive` callable so a request body reader (such as `Request`)
-    and disconnect listeners (such as `StreamResponse` or `SendEventResponse`)
-    can safely share it within the same request without racing or losing
-    uploaded `http.request` body chunks.
-
-    Idempotent: calling `share_receive()` on an already-wrapped callable returns
-    it unchanged. `@middleware`, `@request_response`, and
-    `NextResponse.from_app()` apply this automatically; raw ASGI apps combining
-    `Request` with streaming responses can call `receive = share_receive(receive)`
-    explicitly.
+    Wrap an ASGI `receive` callable so body readers and disconnect listeners
+    share it safely within a request. Idempotent; applied automatically by
+    `@middleware`, `@request_response`, and `NextResponse.from_app()`.
     """
     if _get_shared_receive(receive) is not None:
         return receive

@@ -1,5 +1,6 @@
 import contextvars
 import functools
+import queue
 import threading
 import types
 from collections import deque
@@ -46,14 +47,9 @@ class _ClosingIterator(Iterator[bytes]):
     def __next__(self) -> bytes:
         if self._closed:
             raise StopIteration
-        if self._iterator is None:
-            try:
-                self._iterator = iter(self._iterable)
-            except BaseException:
-                with suppress(Exception):
-                    self.close()
-                raise
         try:
+            if self._iterator is None:
+                self._iterator = iter(self._iterable)
             return next(self._iterator)
         except StopIteration:
             self.close()
@@ -112,16 +108,15 @@ class _TrackedHeaders(MutableHeaders):
         self._ops.append(("del", key.lower(), ""))
 
     def pop(self, key: str, default: Any = _MISSING) -> Any:
-        normalized = key.lower()
-        if default is _MISSING:
-            if normalized not in self._dict:
-                raise KeyError(key)
-            value = self._dict.pop(normalized)[-1]
-        else:
-            values = self._dict.pop(normalized, None)
-            value = default if values is None else values[-1]
-        self._ops.append(("del", normalized, ""))
-        return value
+        try:
+            value = self[key]
+            del self[key]
+            return value
+        except KeyError:
+            if default is _MISSING:
+                raise
+            self._ops.append(("del", key.lower(), ""))
+            return default
 
     def append(self, key: str, value: str) -> None:
         ops_len = len(self._ops)
@@ -196,11 +191,9 @@ class _StartResponse:
                 response = self._response
                 assert response is not None
                 prev_status, prev_headers = response.status_code, response.headers
-                merged = prev_headers
-                if self._tracked_headers is not None:
-                    merged = self._tracked_headers.replay(response_headers)
                 response.status_code = status_code
-                response.headers = merged
+                if self._tracked_headers is not None:
+                    response.headers = self._tracked_headers.replay(response_headers)
                 try:
                     self._outer(status, response.list_headers(as_bytes=False), exc_info)
                 except BaseException:
@@ -323,16 +316,6 @@ class NextResponse(StreamingResponse[bytes]):
             )
             if type(response.headers) is MutableHeaders:
                 tracked = _TrackedHeaders(start.headers)
-                # Preserve changes made by a subclass before tracking was installed.
-                for key in start.headers:
-                    if key not in response.headers:
-                        del tracked[key]
-                for key in response.headers:
-                    values = response.headers.getlist(key)
-                    if tracked.getlist(key) != values:
-                        tracked[key] = values[0]
-                        for value in values[1:]:
-                            tracked.append(key, value)
                 response.headers = tracked
                 start._tracked_headers = tracked
             response._start = start
@@ -347,152 +330,25 @@ class _StreamClosed(BaseException):
     pass
 
 
-class _SyncPipe:
-    """Bounded 1-slot handoff channel between a WSGI worker thread and request thread."""
-
-    def __init__(self) -> None:
-        self._cond = threading.Condition()
-        self._slot: Any = _MISSING
-        self._reply: Any = _MISSING
-        self._demand = False
-        self._closed = False
-        self._aborted = False
-        self._done = False
-
-    def put_and_wait(self, item: Any) -> None:
-        with self._cond:
-            while self._slot is not _MISSING and not self._closed:
-                self._cond.wait()
-            if self._closed:
-                self._aborted = True
-                raise _StreamClosed
-            self._slot = item
-            self._demand = False
-            self._cond.notify_all()
-            while not self._demand and not self._closed:
-                self._cond.wait()
-            if self._closed:
-                self._aborted = True
-                raise _StreamClosed
-            self._demand = False
-
-    def rpc(self, item: Any) -> Any:
-        with self._cond:
-            while self._slot is not _MISSING and not self._closed:
-                self._cond.wait()
-            if self._closed:
-                self._aborted = True
-                raise _StreamClosed
-            self._reply = _MISSING
-            self._slot = item
-            self._cond.notify_all()
-            while self._reply is _MISSING and not self._closed:
-                self._cond.wait()
-            if self._closed:
-                self._aborted = True
-                raise _StreamClosed
-            reply = self._reply
-            self._reply = _MISSING
-            return reply
-
-    def reply(self, value: Any) -> None:
-        with self._cond:
-            self._reply = value
-            self._cond.notify_all()
-
-    def finish(self, item: Any) -> None:
-        with self._cond:
-            while self._slot is not _MISSING and not self._closed:
-                self._cond.wait()
-            if not self._closed:
-                self._slot = item
-            self._done = True
-            self._cond.notify_all()
-
-    def mark_done(self) -> None:
-        with self._cond:
-            self._done = True
-            self._cond.notify_all()
-
-    def take(self, *, request_next: bool = True) -> Any:
-        with self._cond:
-            if (
-                request_next
-                and self._slot is _MISSING
-                and not self._closed
-                and not self._done
-            ):
-                self._demand = True
-                self._cond.notify_all()
-            while self._slot is _MISSING and not self._closed and not self._done:
-                self._cond.wait()
-            if self._slot is not _MISSING:
-                item = self._slot
-                self._slot = _MISSING
-                self._cond.notify_all()
-                return item
-            return None
-
-    def close(self) -> None:
-        with self._cond:
-            self._closed = True
-            self._slot = _MISSING
-            self._cond.notify_all()
-
-    def is_closed(self) -> bool:
-        with self._cond:
-            return self._closed
+_STOP = object()
 
 
 def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGIApp:
     """
-    Opt-in WSGI adapter that converts an imperative `start_response(...)` `write()`
-    application into a synchronous-handoff streaming iterator app.
+    Opt-in WSGI adapter converting an imperative `start_response(...)` `write()`
+    app into a turn-taking streaming iterator app.
 
-    Use this to wrap legacy WSGI applications that continuously call `write()` before
-    returning from `app(environ, start_response)` so stacked `@middleware` layers can
-    inspect/modify headers and stream incrementally without unbounded buffering.
-
-    Trade-offs and PEP 3333 boundaries:
-    - The wrapped `app` runs on a dedicated worker thread using synchronous turn-taking
-      handoff: each `write()` or yielded chunk pauses the worker until the consumer
-      requests the next chunk (or closes the iterable). `threading.local` and
-      thread-affine objects (such as default `sqlite3.Connection`) cannot be shared
-      from the request thread, and `ContextVar` updates inside `app` do not flow
-      back to the caller.
-    - Calling `write(b"")` cannot force header transmission on PEP 3333-compliant
-      downstream WSGI servers (such as Waitress) that defer headers until the first
-      non-empty yielded chunk.
-    - Standalone `stream_write(app)` forwards leading empty `b""` chunks yielded
-      before `start_response()` so the caller can make progress before pulling the
-      next chunk (while still rejecting non-empty chunks or EOF before
-      `start_response()`). However, when wrapped by Baize's synchronous
-      `@middleware` / `NextResponse.from_app()`, `next_call(request)` must populate
-      `NextResponse.status_code` and `NextResponse.headers` before returning an
-      iterable to the outer WSGI caller, so `@middleware` eagerly consumes leading
-      `b""` chunks until `start_response()` is called and cannot transparently
-      satisfy apps that wait for the outer caller to observe `b""` before calling
-      `start_response()`.
-    - Callers must close the returned body iterable (per PEP 3333). On `close()`,
-      blocked `write()` or pull points wake immediately; if `app` is blocked in
-      non-`write()` I/O or sleep, `close()` waits up to `close_timeout` seconds.
-      With `close_timeout=None` (default), synchronous turn-taking and joining the
-      worker on `close()` ensure the worker and request thread never run concurrently
-      or access `environ` concurrently (blocking `close()` if `app` is stuck in
-      non-`write()` I/O or sleep). With a finite `close_timeout`, `close()` unblocks
-      the request thread after the timeout while the daemon worker remains alive
-      (leaking the thread and any open resources it holds) until it finishes or next
-      calls `write()`. In that mode, `stream_write` always passes a shallow
-      `dict(environ)` snapshot with `wsgi.multithread = True` to the worker: top-level
-      `environ` mutations by `app` (such as `REMOTE_USER`) do not propagate back to
-      the caller's `environ`, while nested mutable objects stored in `environ`
-      (including `wsgi.input`, `wsgi.errors`, and custom mutable values) remain shared
-      and may be accessed concurrently after timeout.
+    Runs `app` on a per-request daemon worker thread so `@middleware` can stream
+    `write()` output incrementally with backpressure. When `close_timeout` is
+    set, passes a shallow `dict(environ)` with `wsgi.multithread = True` and
+    joins for at most `close_timeout` seconds on `close()`.
     """
 
     @functools.wraps(app)
     def wsgi(environ: Environ, start_response: StartResponse) -> Iterable[bytes]:
-        pipe = _SyncPipe()
+        to_main: queue.Queue[tuple[str, Any]] = queue.Queue()
+        to_worker: queue.Queue[Any] = queue.Queue()
+        closed = threading.Event()
         close_error: list[BaseException] = []
         start_succeeded = False
         handed_off = False
@@ -502,11 +358,20 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
             worker_environ = dict(environ)
             worker_environ["wsgi.multithread"] = True
 
+        def send(kind: str, payload: Any = None) -> Any:
+            if closed.is_set():
+                raise _StreamClosed
+            to_main.put((kind, payload))
+            reply = to_worker.get()
+            if reply is _STOP:
+                raise _StreamClosed
+            return reply
+
         def write(data: bytes) -> None:
             nonlocal headers_sent, handed_off
             headers_sent = True
             handed_off = True
-            pipe.put_and_wait(("chunk", data))
+            send("chunk", data)
 
         def inner_start(
             status: str,
@@ -519,7 +384,7 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
                     raise AssertionError("Response already started")
                 if headers_sent and exc_info is not None:
                     raise exc_info[1].with_traceback(exc_info[2])
-                err = pipe.rpc(("start", status, list(response_headers), exc_info))
+                err = send("start", (status, list(response_headers), exc_info))
                 if err is not None:
                     raise err
                 start_succeeded = True
@@ -533,41 +398,41 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
             nonlocal headers_sent, handed_off
             app_iter: Optional[Iterable[bytes]] = None
             iterator: Optional[Iterator[bytes]] = None
-            app_iter_closed = False
+            iter_closed = False
 
             def close_app_iter(*, suppress_errors: bool) -> None:
-                nonlocal app_iter_closed
-                if app_iter_closed:
+                nonlocal iter_closed
+                if iter_closed:
                     return
-                app_iter_closed = True
+                iter_closed = True
 
-                def invoke_close(close: Callable[[], Any]) -> None:
+                def invoke(fn: Callable[[], Any]) -> None:
                     try:
-                        close()
+                        fn()
                     except _StreamClosed:
                         pass
 
                 with ExitStack() as stack:
-                    close_iterable = getattr(app_iter, "close", None)
-                    if close_iterable is not None:
-                        stack.callback(invoke_close, close_iterable)
-                    if iterator is not app_iter:
-                        close_iterator = getattr(iterator, "close", None)
-                        if close_iterator is not None:
-                            stack.callback(invoke_close, close_iterator)
+                    for obj in (
+                        app_iter,
+                        None if iterator is app_iter else iterator,
+                    ):
+                        fn = getattr(obj, "close", None)
+                        if fn is not None:
+                            stack.callback(invoke, fn)
                     if suppress_errors:
-                        try:
+                        with suppress(Exception):
                             stack.close()
-                        except Exception:
-                            pass
 
             try:
-                if pipe.is_closed():
+                if closed.is_set():
                     return
                 app_iter = app(worker_environ, inner_start)
                 iterator = iter(app_iter)
-                exhausted = False
-                if not start_succeeded:
+                if start_succeeded and not handed_off:
+                    handed_off = True
+                    send("ready")
+                while True:
                     try:
                         chunk = next(iterator)
                     except StopIteration:
@@ -575,63 +440,44 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
                             raise RuntimeError(
                                 "WSGI application returned without calling 'start_response'."
                             )
-                        exhausted = True
-                    else:
-                        if chunk and not start_succeeded:
-                            raise RuntimeError(
-                                "WSGI application yielded a non-empty chunk before calling 'start_response'."
-                            )
-                        if chunk:
-                            headers_sent = True
-                        handed_off = True
-                        pipe.put_and_wait(("chunk", chunk))
+                        break
+                    if chunk and not start_succeeded:
+                        raise RuntimeError(
+                            "WSGI application yielded a non-empty chunk before calling 'start_response'."
+                        )
+                    if chunk:
+                        headers_sent = True
+                    handed_off = True
+                    send("chunk", chunk)
                 if not handed_off:
                     handed_off = True
-                    pipe.put_and_wait(("ready",))
-                if not exhausted:
-                    while True:
-                        try:
-                            chunk = next(iterator)
-                        except StopIteration:
-                            if not start_succeeded:
-                                raise RuntimeError(
-                                    "WSGI application returned without calling 'start_response'."
-                                )
-                            break
-                        if chunk and not start_succeeded:
-                            raise RuntimeError(
-                                "WSGI application yielded a non-empty chunk before calling 'start_response'."
-                            )
-                        if chunk:
-                            headers_sent = True
-                        pipe.put_and_wait(("chunk", chunk))
+                    send("ready")
                 close_app_iter(suppress_errors=False)
-                pipe.finish(("eof",))
+                to_main.put(("eof", None))
             except _StreamClosed:
                 try:
                     close_app_iter(suppress_errors=False)
                 except BaseException as exc:
                     close_error.append(exc)
             except BaseException as exc:
-                if pipe._aborted:
+                if closed.is_set():
                     close_error.append(exc)
-                    try:
+                    with suppress(BaseException):
                         close_app_iter(suppress_errors=True)
-                    except BaseException:
-                        pass
                 else:
                     terminal_exc: BaseException = exc
                     try:
                         close_app_iter(suppress_errors=True)
                     except BaseException as close_exc:
                         terminal_exc = close_exc
-                    pipe.finish(("error", terminal_exc))
+                    to_main.put(("error", terminal_exc))
             finally:
-                pipe.mark_done()
+                if not closed.is_set():
+                    to_main.put(("eof", None))
 
-        def handle_start(
+        def call_start(
             status: str, headers: list[tuple[str, str]], exc_info: Optional[ExcInfo]
-        ) -> None:
+        ) -> Optional[BaseException]:
             err: Optional[BaseException] = None
             orig_tb: Optional[types.TracebackType] = None
             orig_ctx: Optional[BaseException] = None
@@ -645,9 +491,9 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
                         or isinstance(exc_info[2], types.TracebackType)
                     )
                 ):
+                    # Activate sys.exc_info() for servers like wsgiref that use bare `raise`.
                     err = exc_info[1]
-                    orig_tb = err.__traceback__
-                    orig_ctx = err.__context__
+                    orig_tb, orig_ctx = err.__traceback__, err.__context__
                     try:
                         try:
                             raise err.with_traceback(exc_info[2])
@@ -659,20 +505,36 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
                             exc.with_traceback(exc_info[2])
                         else:
                             err.with_traceback(orig_tb)
-                        pipe.reply(exc)
-                    else:
-                        err.with_traceback(orig_tb)
-                        pipe.reply(None)
+                        return exc
+                    err.with_traceback(orig_tb)
                 else:
                     start_response(status, headers, exc_info)
-                    pipe.reply(None)
+                return None
             except BaseException as exc:
-                pipe.reply(exc)
+                return exc
             finally:
-                exc_info = None
-                err = None
-                orig_tb = None
-                orig_ctx = None
+                exc_info = err = orig_tb = orig_ctx = None
+
+        def pull(*, resume: bool) -> tuple[str, Any]:
+            if resume:
+                to_worker.put(None)
+            while True:
+                kind, payload = to_main.get()
+                if kind != "start":
+                    return kind, payload
+                status, headers, exc_info = payload
+                payload = None
+                try:
+                    to_worker.put(call_start(status, headers, exc_info))
+                finally:
+                    exc_info = None
+
+        def stop_worker() -> None:
+            if not closed.is_set():
+                closed.set()
+                to_worker.put(_STOP)
+            if thread.is_alive():
+                thread.join(timeout=close_timeout)
 
         thread = threading.Thread(
             target=ctx.run, args=(worker,), name="baize-stream-write", daemon=True
@@ -680,31 +542,17 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
         prefetched: Any = _MISSING
         try:
             thread.start()
-            while True:
-                item = pipe.take(request_next=False)
-                if item is None:
-                    raise RuntimeError(
-                        "WSGI application returned without calling 'start_response'."
-                    )
-                kind = item[0]
-                if kind == "start":
-                    _, status, headers, exc_info = item
-                    item = None
-                    try:
-                        handle_start(status, headers, exc_info)
-                    finally:
-                        exc_info = None
-                elif kind == "chunk":
-                    prefetched = item[1]
-                    break
-                elif kind == "ready":
-                    break
-                elif kind == "error":
-                    raise item[1]
+            kind, payload = pull(resume=False)
+            if kind == "chunk":
+                prefetched = payload
+            elif kind == "error":
+                raise payload
+            elif kind != "ready":
+                raise RuntimeError(
+                    "WSGI application returned without calling 'start_response'."
+                )
         except BaseException:
-            pipe.close()
-            if thread.is_alive():
-                thread.join(timeout=close_timeout)
+            stop_worker()
             raise
 
         class _StreamBody(Iterator[bytes]):
@@ -719,50 +567,32 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
                 if self._closed:
                     raise StopIteration
                 if self._prefetched is not _MISSING:
-                    chunk = self._prefetched
-                    self._prefetched = _MISSING
+                    chunk, self._prefetched = self._prefetched, _MISSING
                     return chunk
-                request_next = True
-                while True:
-                    item = pipe.take(request_next=request_next)
-                    request_next = False
-                    if item is None:
-                        self.close()
-                        raise StopIteration
-                    kind = item[0]
-                    if kind == "chunk":
-                        return item[1]
-                    if kind == "start":
-                        _, status, headers, exc_info = item
-                        item = None
-                        try:
-                            handle_start(status, headers, exc_info)
-                        finally:
-                            exc_info = None
-                    elif kind == "error":
-                        exc = item[1]
-                        self.close()
-                        if isinstance(exc, StopIteration):
-                            raise RuntimeError(
-                                "WSGI application raised StopIteration"
-                            ) from exc
-                        raise exc
-                    elif kind == "eof":
-                        self.close()
-                        raise StopIteration
+                kind, payload = pull(resume=True)
+                if kind == "chunk":
+                    return payload
+                self.close()
+                if kind == "error":
+                    if isinstance(payload, StopIteration):
+                        raise RuntimeError(
+                            "WSGI application raised StopIteration"
+                        ) from payload
+                    raise payload
+                raise StopIteration
 
             def close(self) -> None:
                 if self._closed:
                     return
                 self._closed = True
-                pipe.close()
-                thread.join(timeout=close_timeout)
+                stop_worker()
                 if not thread.is_alive() and close_error:
                     raise close_error[0]
 
             def __del__(self) -> None:
                 if not self._closed:
-                    pipe.close()
+                    closed.set()
+                    to_worker.put(_STOP)
 
         return _StreamBody(prefetched)
 
