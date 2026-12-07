@@ -578,13 +578,10 @@ def _iter_header_items(
     if not overrides:
         if callable(multi_items):
             return typing.cast(typing.Iterable[typing.Tuple[str, str]], multi_items())
-        if callable(items_fn):
+        if callable(items_fn) and getattr(cls, "items", None) is not AbcMapping.items:
             return typing.cast(typing.Iterable[typing.Tuple[str, str]], items_fn())
-        assert callable(keys_fn)
-        return [(key, headers[key]) for key in dict.fromkeys(keys_fn())]
-
-    # Subclass overrode read hook(s): never bypass them via base items()/multi_items().
-    if "multi_items" in overrides or "items" in overrides:
+    elif "multi_items" in overrides or "items" in overrides:
+        # Subclass overrode read hook(s): never bypass them via base items()/multi_items().
         max_rank = len(cls.__mro__)
         fn = (
             headers.multi_items
@@ -592,9 +589,12 @@ def _iter_header_items(
             else headers.items
         )
         return typing.cast(typing.Iterable[typing.Tuple[str, str]], fn())
-
-    if not isinstance(headers, AbcMapping) and not any(
-        name in overrides for name in ("keys", "__getitem__", "getlist", "get_list")
+    elif not isinstance(headers, AbcMapping) and (
+        not callable(keys_fn)
+        or (
+            "__iter__" in overrides
+            and overrides.get("keys", len(cls.__mro__)) > overrides["__iter__"]
+        )
     ):
         return typing.cast(typing.Iterable[typing.Tuple[str, str]], headers)
 

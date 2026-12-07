@@ -669,11 +669,17 @@ def test_headers_subclass_filters_never_leak():
         def __init__(self, pairs):
             self._pairs = list(pairs)
 
+        def keys(self):
+            return [k for k, _ in self._pairs]
+
         def items(self):
             return list(self._pairs)
 
         def __iter__(self):
             return iter(self._pairs)
+
+        def __getitem__(self, key):
+            return self.getlist(key)[0]
 
         def getlist(self, key):
             return [v for k, v in self._pairs if k.lower() == key.lower()]
@@ -686,6 +692,10 @@ def test_headers_subclass_filters_never_leak():
                 if pair[0].lower() != "authorization"
             )
 
+    class FilteredWerkzeugIterAndGetItem(FilteredWerkzeugIter):
+        def __getitem__(self, key):
+            return "custom" if key.lower() == "x-other" else super().__getitem__(key)
+
     for src in (
         FilteredHttpxItems(base_pairs),
         OrderedFilteredHttpx(base_pairs),
@@ -695,6 +705,7 @@ def test_headers_subclass_filters_never_leak():
             raw=[(k.lower().encode(), v.encode()) for k, v in base_pairs]
         ),
         FilteredWerkzeugIter(base_pairs),
+        FilteredWerkzeugIterAndGetItem(base_pairs),
     ):
         copied = Headers(src)
         assert "authorization" not in copied
