@@ -1585,6 +1585,51 @@ async def test_asgi_middleware_core_protocol():
         )
     assert cleaned == ["app"]
 
+    # Concurrent gather(next_call, next_call) failing before start cancels sibling downstream,
+    # and an escaped next_call cannot spawn downstream work after middleware cleanup.
+    second_entered = asyncio.Event()
+    blocked = asyncio.Event()
+    gather_closed = []
+    producers = []
+
+    async def concurrent_app(scope, receive, send):
+        idx = len(producers)
+        producers.append(asyncio.current_task())
+        try:
+            if idx == 0:
+                await second_entered.wait()
+                raise ValueError("first failed before start")
+            second_entered.set()
+            await blocked.wait()
+        finally:
+            gather_closed.append(idx)
+
+    @middleware
+    async def gather_mw(request, next_call):
+        await asyncio.gather(next_call(request), next_call(request))
+        return PlainTextResponse("unreachable")
+
+    with pytest.raises(ValueError, match="first failed before start"):
+        await asyncio.wait_for(_run_asgi(gather_mw(concurrent_app)), timeout=2)
+    assert len(producers) == 2 and all(t.done() for t in producers)
+    assert producers[1].cancelled()
+    assert sorted(gather_closed) == [0, 1]
+
+    late_call = None
+
+    @middleware
+    async def escape_mw(request, next_call):
+        nonlocal late_call
+        late_call = lambda: next_call(request)  # noqa: E731
+        return PlainTextResponse("done")
+
+    async def must_not_start(scope, receive, send):
+        raise AssertionError("late next_call started downstream")
+
+    assert (await _run_asgi(escape_mw(must_not_start)))[2] == b"done"
+    with pytest.raises(RuntimeError, match="after middleware cleanup"):
+        await late_call()
+
 
 @pytest.mark.asyncio
 async def test_asgi_middleware_extensions_and_headers(tmp_path):

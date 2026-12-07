@@ -134,7 +134,7 @@ def _pick_error(current: Optional[BaseException], exc: BaseException) -> BaseExc
     return exc if current is None or rank(exc) > rank(current) else current
 
 
-async def _cancel_and_wait(task: "asyncio.Task[None]") -> None:
+async def _cancel_and_wait(task: "asyncio.Task[Any]") -> None:
     if not task.done():
         task.cancel()
     cancelled = False
@@ -371,10 +371,22 @@ class NextResponse(StreamingResponse[bytes]):
             raise
 
 
-async def _aclose_responses(responses: list[NextResponse]) -> None:
+async def _aclose_responses(
+    responses: list[NextResponse],
+    in_flight: Iterable["asyncio.Task[Any]"] = (),
+) -> None:
+    current = asyncio.current_task()
+    pending = [task for task in in_flight if task is not current]
+    for task in pending:
+        task.cancel()
     for response in responses:
         response._cancel_task()
     error: Optional[BaseException] = None
+    for task in pending:
+        try:
+            await _cancel_and_wait(task)
+        except BaseException as exc:
+            error = _pick_error(error, exc)
     for response in responses:
         try:
             await response.aclose()
@@ -430,23 +442,44 @@ def middleware(
             receive = share_receive(receive)
             request = NextRequest(scope, receive, send)
             next_responses: list[NextResponse] = []
+            in_flight: set["asyncio.Task[Any]"] = set()
+            closed = False
 
             async def next_call(request: NextRequest) -> NextResponse:
-                response = await NextResponse.from_app(app, request)
-                next_responses.append(response)
-                return response
+                if closed:
+                    raise RuntimeError(
+                        "Cannot call next_call after middleware cleanup started."
+                    )
+                caller = asyncio.current_task()
+                if caller is not None:
+                    in_flight.add(caller)
+                try:
+                    response = await NextResponse.from_app(app, request)
+                    if closed:
+                        await response.aclose()
+                        raise RuntimeError(
+                            "Cannot call next_call after middleware cleanup started."
+                        )
+                    next_responses.append(response)
+                    return response
+                finally:
+                    if caller is not None:
+                        in_flight.discard(caller)
 
             try:
                 response = await handler(request, next_call)
                 await response(scope, receive, send)
+                closed = True
                 await _aclose_responses(
-                    [r for r in next_responses if not r._body_complete]
+                    [r for r in next_responses if not r._body_complete],
+                    in_flight,
                 )
                 for next_response in next_responses:
                     if next_response._body_complete:
                         await next_response.wait()
             except BaseException:
-                await _aclose_responses(next_responses)
+                closed = True
+                await _aclose_responses(next_responses, in_flight)
                 raise
 
         return asgi
