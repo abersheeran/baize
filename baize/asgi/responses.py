@@ -253,13 +253,24 @@ class SendEventResponse(StreamingResponse[ServerSentEvent]):
 
         try:
             while not (push_future.done() and q.empty()):
-                try:
-                    event = await asyncio.wait_for(q.get(), timeout=self.ping_interval)
-                    if event is None:
-                        break
-                    yield build_bytes_from_sse(event, self.charset)
-                except asyncio.TimeoutError:
-                    yield b": ping\n\n"
+                if not q.empty():
+                    event = q.get_nowait()
+                else:
+                    getter = asyncio.ensure_future(q.get())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {getter}, timeout=self.ping_interval
+                        )
+                    except BaseException:
+                        getter.cancel()
+                        raise
+                    if not done and getter.cancel():
+                        yield b": ping\n\n"
+                        continue
+                    event = getter.result()
+                if event is None:
+                    break
+                yield build_bytes_from_sse(event, self.charset)
         finally:
             closing = True
             while not q.empty():

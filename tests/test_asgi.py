@@ -1911,9 +1911,11 @@ async def test_asgi_middleware_sse_disconnect():
             try:
                 assert var.get() == "outer"
                 with anyio.CancelScope():
-                    for idx in range(10):
+                    idx = 0
+                    while True:
                         yield ServerSentEvent(data=str(idx))
-                        await asyncio.sleep(0.01)
+                        idx += 1
+                        await asyncio.sleep(0)
             except (asyncio.CancelledError, GeneratorExit):
                 await asyncio.sleep(0)
                 stream_cleaned.set()
@@ -1948,6 +1950,77 @@ async def test_asgi_middleware_sse_disconnect():
         var.reset(token)
     assert stream_cleaned.is_set()
     assert len(chunks_sent) == 2
+
+    # Idle SSE waiting on ping_interval also cancels and cleans up deterministically.
+    idle_cleaned = asyncio.Event()
+    idle_chunks = []
+
+    @request_response
+    async def idle_sse_view(request: Request) -> Response:
+        async def gen():
+            try:
+                assert var.get() == "outer"
+                with anyio.CancelScope():
+                    yield ServerSentEvent(data="0")
+                    await asyncio.Future()
+            except (asyncio.CancelledError, GeneratorExit):
+                await asyncio.sleep(0)
+                idle_cleaned.set()
+                raise
+
+        return SendEventResponse(gen(), ping_interval=0.01)
+
+    async def fail_on_ping(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            if message["body"] == b": ping\n\n":
+                raise ConnectionResetError("client disconnected on ping")
+            idle_chunks.append(message["body"])
+
+    token = var.set("outer")
+    try:
+        with pytest.raises(ConnectionResetError, match="client disconnected on ping"):
+            await asyncio.wait_for(
+                passthrough(idle_sse_view)(scope, receive, fail_on_ping), timeout=2
+            )
+    finally:
+        var.reset(token)
+    assert idle_cleaned.is_set()
+    assert idle_chunks == [b"data: 0\n\n"]
+
+    # Downstream send() on an already-closed middleware pipe raises OSError (ASGI 2.5).
+    downstream_errors: list[BaseException] = []
+
+    async def ignore_cancel_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        try:
+            while True:
+                await send(
+                    {"type": "http.response.body", "body": b"x", "more_body": True}
+                )
+        except asyncio.CancelledError:
+            try:
+                await send(
+                    {"type": "http.response.body", "body": b"late", "more_body": True}
+                )
+            except BaseException as exc:
+                downstream_errors.append(exc)
+                raise
+
+    seen = 0
+
+    async def fail_second_chunk(message):
+        nonlocal seen
+        if message["type"] == "http.response.body" and message.get("body"):
+            if seen == 1:
+                raise ConnectionResetError("outer disconnect")
+            seen += 1
+
+    with pytest.raises(ConnectionResetError, match="outer disconnect"):
+        await asyncio.wait_for(
+            passthrough(ignore_cancel_app)(scope, receive, fail_second_chunk), timeout=2
+        )
+    assert len(downstream_errors) == 1
+    assert isinstance(downstream_errors[0], ConnectionResetError)
 
 
 @pytest.mark.asyncio

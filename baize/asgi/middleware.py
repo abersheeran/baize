@@ -288,6 +288,8 @@ class NextResponse(StreamingResponse[bytes]):
         )
 
         async def send(message: Message) -> None:
+            if body._closed:
+                raise ConnectionResetError("Response stream closed.")
             if message["type"] == "http.response.start":
                 if response_started.done():
                     raise RuntimeError("ASGI application started the response twice.")
@@ -310,6 +312,8 @@ class NextResponse(StreamingResponse[bytes]):
                 chunk = message.get("body", b"")
                 if chunk:
                     await body.push(chunk)
+                    if body._closed:
+                        raise ConnectionResetError("Response stream closed.")
                 if not message.get("more_body", False):
                     await body.push_eof()
             else:
