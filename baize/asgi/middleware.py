@@ -14,9 +14,8 @@ from typing import Any, Optional, Union
 
 from ..datastructures import Headers
 from ..typing import ASGIApp, Message, Receive, Scope, Send
-from .helper import send_http_body, send_http_start
 from .requests import Request
-from .responses import Response, StreamingResponse, share_receive
+from .responses import Response, StreamingResponse
 
 
 class PipeStream(AsyncIterator[bytes]):
@@ -266,16 +265,7 @@ class NextResponse(StreamingResponse[bytes]):
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
-            await send_http_start(
-                send, self.status_code, self.list_headers(as_bytes=True)
-            )
-            stream = self.render_stream()
-            try:
-                async for chunk in stream:
-                    await send_http_body(send, chunk, more_body=True)
-            finally:
-                await stream.aclose()
-            await send_http_body(send)
+            await super().__call__(scope, receive, send)
             await self.wait()
         except BaseException:
             await self.aclose()
@@ -291,8 +281,11 @@ class NextResponse(StreamingResponse[bytes]):
         )
         body = PipeStream()
         downstream_scope, sync_scope = _prepare_downstream_scope(request._scope)
-        downstream_receive = share_receive(request._receive)
-        request._receive = downstream_receive
+        downstream_receive = (
+            request._receive_body_message
+            if request._buffered_message is not None or request._is_disconnected
+            else request._receive
+        )
 
         async def send(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -439,7 +432,6 @@ def middleware(
             if scope["type"] != "http":
                 await app(scope, receive, send)
                 return
-            receive = share_receive(receive)
             request = NextRequest(scope, receive, send)
             next_responses: list[NextResponse] = []
             in_flight: set["asyncio.Task[Any]"] = set()

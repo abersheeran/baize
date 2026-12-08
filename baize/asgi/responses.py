@@ -3,14 +3,12 @@ import asyncio
 import json
 import os
 import stat
-from collections import deque
 from mimetypes import guess_type
 from random import choices as random_choices
 from typing import (
     Any,
     AsyncGenerator,
     AsyncIterable,
-    Deque,
     Dict,
     Generic,
     Iterable,
@@ -31,7 +29,7 @@ from baize.responses import (
     build_bytes_from_sse,
     iri_to_uri,
 )
-from baize.typing import Message, Protocol, Receive, Scope, Send, ServerSentEvent
+from baize.typing import Protocol, Receive, Scope, Send, ServerSentEvent
 
 from .helper import send_http_body, send_http_start
 
@@ -140,126 +138,6 @@ class RedirectResponse(Response):
         self.headers["location"] = iri_to_uri(str(url))
 
 
-class _SharedReceive:
-    """
-    Bounded per-request coordinator sharing an ASGI `receive` callable across
-    body readers and disconnect listeners without racing or dropping frames.
-
-    Buffers at most one non-empty `http.request` chunk, or peeks past a single
-    leading empty `body=b"", more_body=True` frame (e.g. `httpx.ASGITransport`).
-    """
-
-    def __init__(self, receive: Receive) -> None:
-        self._raw = receive
-        self._reading = False
-        self._buffered: Deque[Message] = deque()
-        self._request_eof = False
-        self._disconnected = False
-        self._changed: Optional[asyncio.Event] = None
-
-    def _notify(self) -> None:
-        event, self._changed = self._changed, None
-        if event is not None:
-            event.set()
-
-    async def _wait_change(self) -> None:
-        if self._changed is None:
-            self._changed = asyncio.Event()
-        await self._changed.wait()
-
-    def _can_peek(self) -> bool:
-        if self._request_eof or not self._buffered:
-            return True
-        if len(self._buffered) == 1:
-            first = self._buffered[0]
-            return (
-                first.get("type") == "http.request"
-                and not first.get("body", b"")
-                and bool(first.get("more_body", False))
-            )
-        return False
-
-    async def _read_raw(
-        self, *, buffer_request: bool, timeout: Optional[float] = None
-    ) -> Optional[Message]:
-        was_eof = self._request_eof
-        self._reading = True
-        try:
-            if timeout is None:
-                message = await self._raw()
-            else:
-                try:
-                    message = await asyncio.wait_for(self._raw(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    return None
-            if message["type"] == "http.disconnect":
-                self._disconnected = True
-            elif message["type"] == "http.request":
-                if not message.get("more_body", False):
-                    self._request_eof = True
-                if buffer_request and not was_eof:
-                    self._buffered.append(message)
-            return message
-        finally:
-            self._reading = False
-            self._notify()
-
-    async def receive(self) -> Message:
-        while True:
-            if self._buffered:
-                message = self._buffered.popleft()
-                self._notify()
-                return message
-            if self._disconnected:
-                return {"type": "http.disconnect"}
-            if self._reading:
-                await self._wait_change()
-                continue
-            raw_message = await self._read_raw(buffer_request=False)
-            assert raw_message is not None
-            return raw_message
-
-    async def wait_disconnect(self) -> None:
-        while not self._disconnected:
-            if self._reading or not self._can_peek():
-                await self._wait_change()
-                continue
-            was_eof = self._request_eof
-            await self._read_raw(buffer_request=True)
-            if not self._disconnected and was_eof:
-                await asyncio.sleep(0)
-
-    async def probe_disconnect(self) -> bool:
-        if self._disconnected:
-            return True
-        if self._reading or not self._can_peek():
-            await asyncio.sleep(0)
-            return self._disconnected
-        await self._read_raw(buffer_request=True, timeout=0.0000001)
-        return self._disconnected
-
-
-def _get_shared_receive(receive: Receive) -> Optional[_SharedReceive]:
-    shared = getattr(receive, "__self__", None)
-    return shared if isinstance(shared, _SharedReceive) else None
-
-
-def _unwrap_receive(receive: Receive) -> Receive:
-    shared = _get_shared_receive(receive)
-    return receive if shared is None else shared._raw
-
-
-def share_receive(receive: Receive) -> Receive:
-    """
-    Wrap an ASGI `receive` callable so body readers and disconnect listeners
-    share it safely within a request. Idempotent; applied automatically by
-    `@middleware`, `@request_response`, and `NextResponse.from_app()`.
-    """
-    if _get_shared_receive(receive) is not None:
-        return receive
-    return _SharedReceive(receive).receive
-
-
 class StreamingResponse(Response, abc.ABC, Generic[_ContentType]):
     def __init__(
         self,
@@ -269,45 +147,21 @@ class StreamingResponse(Response, abc.ABC, Generic[_ContentType]):
     ) -> None:
         super().__init__(status_code, headers)
         self.iterable = iterable
-        self._client_closed = False
 
     @abc.abstractmethod
     async def render_stream(self) -> AsyncGenerator[bytes, None]:
         raise NotImplementedError
         yield
 
-    async def wait_close(self, receive: Receive) -> None:
-        shared = _get_shared_receive(receive)
-        if shared is not None:
-            await shared.wait_disconnect()
-            self._client_closed = True
-            return
-        while not self._client_closed:
-            message = await receive()
-            self._client_closed = message["type"] == "http.disconnect"
-            if not self._client_closed:
-                await asyncio.sleep(0)
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        self._client_closed = False
         await send_http_start(send, self.status_code, self.list_headers(as_bytes=True))
-        wait_close_future = asyncio.ensure_future(self.wait_close(receive))
         generator = self.render_stream()
         try:
-            while not self._client_closed:
-                chunk = await generator.asend(None)
-                if self._client_closed:
-                    break
+            async for chunk in generator:
                 await send_http_body(send, chunk, more_body=True)
-        except StopAsyncIteration:
-            pass
         finally:
-            wait_close_future.cancel()
             await generator.aclose()
-            if wait_close_future.done() and not wait_close_future.cancelled():
-                wait_close_future.exception()
-
-        return await send_http_body(send)
+        await send_http_body(send)
 
 
 class StreamResponse(StreamingResponse[bytes]):
@@ -335,7 +189,7 @@ class SendEventResponse(StreamingResponse[ServerSentEvent]):
     """
     Server-sent events response.
 
-    When the cilent closes the connection, the generator will be closed.
+    A failed send closes the generator.
     Use `try-finally` to clean up resources.
 
     ```python
@@ -375,24 +229,25 @@ class SendEventResponse(StreamingResponse[ServerSentEvent]):
     async def render_stream(self) -> AsyncGenerator[bytes, None]:
         q: "asyncio.Queue[ServerSentEvent | None]" = asyncio.Queue(maxsize=1)
 
-        should_stop = False
+        closing = False
 
         async def push() -> None:
-            nonlocal should_stop
-
             try:
                 i = self.iterable.__aiter__()
 
-                while not should_stop:
+                while not closing:
                     try:
                         await q.put(await i.__anext__())
                     except StopAsyncIteration:
-                        should_stop = True
+                        break
             finally:
-                await q.put(None)
-                g = self.iterable
-                if hasattr(g, "aclose"):
-                    await g.aclose()  # type: ignore
+                try:
+                    if not closing:
+                        await q.put(None)
+                finally:
+                    g = self.iterable
+                    if hasattr(g, "aclose"):
+                        await g.aclose()  # type: ignore
 
         push_future = asyncio.ensure_future(push())
 
@@ -406,10 +261,16 @@ class SendEventResponse(StreamingResponse[ServerSentEvent]):
                 except asyncio.TimeoutError:
                     yield b": ping\n\n"
         finally:
-            should_stop = True
+            closing = True
             while not q.empty():
                 q.get_nowait()  # pragma: no cover
-            if not push_future.cancel():
+            if push_future.cancel():
+                await asyncio.wait({push_future})
+                if push_future.done() and not push_future.cancelled():
+                    exc = push_future.exception()
+                    if exc is not None and not isinstance(exc, Exception):
+                        raise exc
+            elif not push_future.cancelled():
                 exc = push_future.exception()
                 if exc is not None:
                     raise exc

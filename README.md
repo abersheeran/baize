@@ -5,6 +5,8 @@
 
 Powerful and exquisite WSGI/ASGI framework/toolkit. Only relies on the standard library.
 
+Supports ASGI Core 3.0 with the ASGI HTTP/WebSocket sub-specification 2.5, and WSGI 1.0 (PEP 3333).
+
 The minimize implementation of methods required in the Web framework. No redundant implementation means that you can freely customize functions without considering the conflict with baize's own implementation.
 
 Under the ASGI/WSGI protocol, the interface of the request object and the response object is almost the same, only need to add or delete `await` in the appropriate place. In addition, it should be noted that ASGI supports WebSocket but WSGI does not.

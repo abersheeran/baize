@@ -1,5 +1,7 @@
 # WSGI (Web Server Gateway Interface)
 
+BáiZé targets WSGI 1.0 as specified in PEP 3333.
+
 ## HTTPConnection
 
 ```{eval-rst}

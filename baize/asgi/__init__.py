@@ -10,7 +10,6 @@ from baize.asgi.responses import (
     SendEventResponse,
     SmallResponse,
     StreamResponse,
-    share_receive,
 )
 from baize.asgi.routing import Hosts, Router, Subpaths
 from baize.asgi.shortcut import decorator, request_response, websocket_session
@@ -44,7 +43,6 @@ __all__ = [
     "StreamResponse",
     "FileResponse",
     "SendEventResponse",
-    "share_receive",
     "Router",
     "Subpaths",
     "Hosts",

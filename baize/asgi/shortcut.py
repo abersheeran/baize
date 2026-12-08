@@ -4,7 +4,7 @@ from typing import Awaitable, Callable
 from baize.typing import ASGIApp, Receive, Scope, Send
 
 from .requests import Request
-from .responses import Response, share_receive
+from .responses import Response
 from .websocket import WebSocket, WebsocketDenialResponse
 
 ViewType = Callable[[Request], Awaitable[Response]]
@@ -26,7 +26,6 @@ def request_response(view: ViewType) -> ASGIApp:
         if scope["type"] == "websocket":
             return await WebsocketDenialResponse(Response(404))(scope, receive, send)
         else:
-            receive = share_receive(receive)
             request = Request(scope, receive, send)
             resposne = await view(request)
             return await resposne(scope, receive, send)

@@ -1,8 +1,10 @@
+import gc
 import json
 import sys
 import tempfile
 import threading
 import time
+import weakref
 from contextvars import ContextVar
 from email.parser import BytesParser
 from io import BytesIO, StringIO
@@ -1014,7 +1016,7 @@ def test_wsgi_middleware_protocol_ordering_and_cleanup():
     it = replace_body(tracked_app)(env, lambda s, h, e=None: (lambda _b: None))
     assert next(it) == b"first"
     it.close()
-    assert set(closed) == {"app", "replacement"}
+    assert closed == ["replacement", "app"]
 
     closed.clear()
 
@@ -1237,26 +1239,6 @@ def test_wsgi_stream_write():
     assert "RuntimeError: app boom" in err_text
     assert "call_start" not in err_text
 
-    # Delayed 204 close() error surfaces on body close, not before returning body iterable.
-    class Delayed204:
-        def __init__(self, sr):
-            self._sr = sr
-
-        def __iter__(self):
-            self._sr("204 No Content", [])
-            return iter(())
-
-        def close(self):
-            raise RuntimeError("close boom")
-
-    env = {}
-    setup_testing_defaults(env)
-    it = stream_write(lambda e, sr: Delayed204(sr))(
-        env, lambda s, h, e=None: (lambda _b: None)
-    )
-    with pytest.raises(RuntimeError, match="close boom"):
-        list(it)
-
     # StopIteration raised inside app() is wrapped rather than treated as EOF.
     def stop_iter_app(environ, start_response):
         write = start_response("200 OK", [])
@@ -1304,3 +1286,55 @@ def test_wsgi_stream_write():
         assert "APP_KEY" not in outer_env
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("consume", [True, False], ids=["eof", "unstarted"])
+def test_wsgi_stream_write_close_error(consume):
+    class Delayed204:
+        def __init__(self, sr):
+            self._sr = sr
+
+        def __iter__(self):
+            self._sr("204 No Content", [])
+            return iter(())
+
+        def close(self):
+            raise RuntimeError("close boom")
+
+    env = {}
+    setup_testing_defaults(env)
+    it = stream_write(lambda e, sr: Delayed204(sr))(
+        env, lambda s, h, e=None: (lambda _b: None)
+    )
+    with pytest.raises(RuntimeError, match="close boom"):
+        if consume:
+            list(it)
+        else:
+            it.close()
+    it.close()
+    assert list(it) == []
+
+
+def test_wsgi_stream_write_gc_aborts_worker():
+    worker = None
+    cleaned = threading.Event()
+
+    def app(environ, start_response):
+        nonlocal worker
+        worker = threading.current_thread()
+        write = start_response("200 OK", [])
+        try:
+            write(b"first")
+        finally:
+            cleaned.set()
+        return []
+
+    it = stream_write(app)({}, lambda s, h, e=None: (lambda _b: None))
+    iterator_ref = weakref.ref(it)
+    del it
+    gc.collect()
+    assert iterator_ref() is None
+    assert worker is not None
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert cleaned.is_set()

@@ -1,6 +1,6 @@
 import asyncio
 import json
-from typing import Any, AsyncIterator, Dict, Iterator, Mapping
+from typing import Any, AsyncIterator, Dict, Iterator, Mapping, Optional
 from urllib.parse import parse_qsl
 
 from baize.datastructures import (
@@ -14,11 +14,10 @@ from baize.datastructures import (
 from baize.exceptions import MalformedJSON, MalformedMultipart, UnsupportedMediaType
 from baize.multipart_helper import parse_async_stream as parse_multipart
 from baize.requests import MoreInfoFromHeaderMixin
-from baize.typing import Receive, Scope, Send
+from baize.typing import Message, Receive, Scope, Send
 from baize.utils import cached_property
 
 from .helper import empty_receive, empty_send
-from .responses import _get_shared_receive, _unwrap_receive
 
 
 class ClientDisconnect(Exception):
@@ -57,7 +56,7 @@ class HTTPConnection(Mapping[str, Any], MoreInfoFromHeaderMixin):
         return (
             self._scope == other._scope
             and self._send == other._send
-            and _unwrap_receive(self._receive) == _unwrap_receive(other._receive)
+            and self._receive == other._receive
         )
 
     @cached_property
@@ -113,6 +112,7 @@ class Request(HTTPConnection):
         super().__init__(scope, receive, send)
         self._stream_consumed = False
         self._is_disconnected = False
+        self._buffered_message: Optional[Message] = None
 
     @property
     def method(self) -> str:
@@ -120,6 +120,14 @@ class Request(HTTPConnection):
         HTTP method. Uppercase string.
         """
         return self["method"]
+
+    async def _receive_body_message(self) -> Message:
+        if self._buffered_message is not None:
+            message, self._buffered_message = self._buffered_message, None
+            return message
+        if self._is_disconnected:
+            return {"type": "http.disconnect"}
+        return await self._receive()
 
     async def stream(self) -> AsyncIterator[bytes]:
         """
@@ -139,7 +147,7 @@ class Request(HTTPConnection):
 
         self._stream_consumed = True
         while True:
-            message = await self._receive()
+            message = await self._receive_body_message()
             if message["type"] == "http.request":
                 body = message.get("body", b"")
                 if body:
@@ -225,14 +233,15 @@ class Request(HTTPConnection):
         """
         The method used to determine whether the connection is interrupted.
         """
-        if not self._is_disconnected:
-            shared = _get_shared_receive(self._receive)
-            if shared is not None:
-                self._is_disconnected = await shared.probe_disconnect()
-            else:
-                try:
-                    message = await asyncio.wait_for(self._receive(), timeout=0.0000001)
-                    self._is_disconnected = message.get("type") == "http.disconnect"
-                except asyncio.TimeoutError:
-                    pass
+        if not self._is_disconnected and self._buffered_message is None:
+            try:
+                message = await asyncio.wait_for(self._receive(), timeout=0.0000001)
+                if message.get("type") == "http.disconnect":
+                    self._is_disconnected = True
+                elif (
+                    not self._stream_consumed and message.get("type") == "http.request"
+                ):
+                    self._buffered_message = message
+            except asyncio.TimeoutError:
+                pass
         return self._is_disconnected

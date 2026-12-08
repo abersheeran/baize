@@ -35,7 +35,6 @@ from baize.asgi import (
     WebSocketDisconnect,
     decorator,
     request_response,
-    share_receive,
     websocket_session,
     middleware,
     NextRequest,
@@ -424,6 +423,38 @@ async def test_request_is_disconnected():
 
 
 @pytest.mark.asyncio
+async def test_request_is_disconnected_before_reading_body():
+    messages = iter([{"type": "http.disconnect"}])
+
+    async def receive():
+        return next(messages)
+
+    request = Request({"type": "http"}, receive)
+    assert await request.is_disconnected()
+    with pytest.raises(ClientDisconnect):
+        await request.body
+
+
+@pytest.mark.asyncio
+async def test_request_disconnect_probe_buffers_one_frame():
+    messages = iter(
+        [
+            {"type": "http.request", "body": b"first", "more_body": False},
+            {"type": "http.disconnect"},
+        ]
+    )
+
+    async def receive():
+        return next(messages)
+
+    request = Request({"type": "http"}, receive)
+    assert not await request.is_disconnected()
+    assert not await request.is_disconnected()
+    assert await request.body == b"first"
+    assert await request.is_disconnected()
+
+
+@pytest.mark.asyncio
 async def test_request_cookies():
     async def app(scope, receive, send):
         request = Request(scope, receive)
@@ -654,6 +685,63 @@ async def test_stream_response():
     ) as client:
         response = await client.get("/")
         assert response.content == b"".join(str(i).encode("utf-8") for i in range(10))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response_class, chunk, close_error",
+    [
+        pytest.param(StreamResponse, b"hello", None, id="stream"),
+        pytest.param(SendEventResponse, ServerSentEvent(data="hello"), None, id="sse"),
+        pytest.param(
+            SendEventResponse,
+            ServerSentEvent(data="hello"),
+            ValueError("close error"),
+            id="sse-close-error",
+        ),
+    ],
+)
+async def test_streaming_response_send_disconnect(response_class, chunk, close_error):
+    cleaned = asyncio.Event()
+    disconnect = ConnectionResetError("client disconnected")
+
+    async def generator():
+        try:
+            while True:
+                yield chunk
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+            if close_error is not None:
+                raise close_error
+
+    async def receive():
+        pytest.fail("Streaming responses should not read from receive()")
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            assert message["more_body"]
+            raise disconnect
+
+    response = response_class(generator())
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.5"}}
+    with pytest.raises(ConnectionResetError) as exc_info:
+        await asyncio.wait_for(response(scope, receive, send), timeout=2)
+    assert exc_info.value is disconnect
+    assert cleaned.is_set()
+
+
+@pytest.mark.asyncio
+async def test_stream_response_propagates_application_oserror():
+    error = FileNotFoundError("missing stream source")
+
+    async def generator():
+        yield b"first"
+        raise error
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        await _run_asgi(StreamResponse(generator()))
+    assert exc_info.value is error
 
 
 README = """\
@@ -1399,7 +1487,7 @@ async def test_next_request():
 async def _run_asgi(app, *, scope=None, messages=None):
     req_scope = {
         "type": "http",
-        "asgi": {"version": "3.0"},
+        "asgi": {"version": "3.0", "spec_version": "2.5"},
         "http_version": "1.1",
         "method": "GET",
         "scheme": "http",
@@ -1734,7 +1822,7 @@ async def test_asgi_middleware_extensions_and_headers(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_asgi_shared_receive_and_disconnect():
+async def test_asgi_duplex_streaming():
     @middleware
     async def passthrough(request, next_call):
         return await next_call(request)
@@ -1763,9 +1851,16 @@ async def test_asgi_shared_receive_and_disconnect():
     )
     assert body == b"HELLO"
 
-    # Raw ASGI app opting into share_receive explicitly.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("middleware_probe", [False, True])
+async def test_asgi_raw_duplex_streaming(middleware_probe):
+    @middleware
+    async def probe(request, next_call):
+        assert not await request.is_disconnected()
+        return await next_call(request)
+
     async def raw_duplex(scope, receive, send):
-        receive = share_receive(receive)
         req = Request(scope, receive, send)
 
         async def gen():
@@ -1774,16 +1869,39 @@ async def test_asgi_shared_receive_and_disconnect():
         await StreamResponse(gen())(scope, receive, send)
 
     _, _, body = await _run_asgi(
-        raw_duplex,
+        probe(raw_duplex) if middleware_probe else raw_duplex,
         scope={"method": "POST"},
         messages=[{"type": "http.request", "body": b"raw", "more_body": False}],
     )
     assert body == b"RAW"
 
-    # Cooperative ASGI 2.3 disconnect stops StreamResponse / SendEventResponse inside @middleware,
-    # while in-task ContextVar and anyio.CancelScope work directly inside render_stream().
+    if middleware_probe:
+
+        @middleware
+        async def probe_disconnected(request, next_call):
+            assert await request.is_disconnected()
+            return await next_call(request)
+
+        @request_response
+        async def read_body(request: Request) -> Response:
+            await request.body
+            return PlainTextResponse("unreachable")
+
+        with pytest.raises(ClientDisconnect):
+            await _run_asgi(
+                probe_disconnected(read_body),
+                scope={"method": "POST"},
+                messages=[{"type": "http.disconnect"}],
+            )
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_sse_disconnect():
+    @middleware
+    async def passthrough(request, next_call):
+        return await next_call(request)
+
     var: ContextVar[str] = ContextVar("asgi_stream_var", default="unset")
-    disconnect_event = asyncio.Event()
     stream_cleaned = asyncio.Event()
     chunks_sent = []
 
@@ -1796,45 +1914,51 @@ async def test_asgi_shared_receive_and_disconnect():
                     for idx in range(10):
                         yield ServerSentEvent(data=str(idx))
                         await asyncio.sleep(0.01)
-            finally:
+            except (asyncio.CancelledError, GeneratorExit):
+                await asyncio.sleep(0)
                 stream_cleaned.set()
+                raise
 
         return SendEventResponse(gen(), ping_interval=0.05)
 
-    req_done = False
-
-    async def controlled_receive():
-        nonlocal req_done
-        if not req_done:
-            req_done = True
-            return {"type": "http.request", "body": b"", "more_body": False}
-        await disconnect_event.wait()
-        return {"type": "http.disconnect"}
+    async def receive():
+        pytest.fail("Streaming responses should not read from receive()")
 
     async def capture_send(message):
+        if len(chunks_sent) == 2:
+            raise ConnectionResetError("client disconnected")
         if message["type"] == "http.response.body" and message.get("body"):
             chunks_sent.append(message["body"])
-            if len(chunks_sent) == 2:
-                disconnect_event.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.5"},
+        "method": "GET",
+        "path": "/",
+        "headers": [],
+    }
 
     token = var.set("outer")
     try:
-        await asyncio.wait_for(
-            passthrough(sse_view)(
-                {"type": "http", "method": "GET", "path": "/", "headers": []},
-                controlled_receive,
-                capture_send,
-            ),
-            timeout=2,
-        )
+        with pytest.raises(ConnectionResetError, match="client disconnected"):
+            await asyncio.wait_for(
+                passthrough(sse_view)(scope, receive, capture_send), timeout=2
+            )
     finally:
         var.reset(token)
     assert stream_cleaned.is_set()
-    assert 2 <= len(chunks_sent) < 10
+    assert len(chunks_sent) == 2
 
-    # Real TCP + h11 smoke test: streaming through @middleware + client disconnect cleanup.
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_tcp_disconnect():
+    @middleware
+    async def passthrough(request, next_call):
+        return await next_call(request)
+
     tcp_cleaned = asyncio.Event()
-    first_chunk_sent = asyncio.Event()
+    peer_closed = asyncio.Event()
+    send_failed = asyncio.Event()
 
     @request_response
     async def tcp_stream(request: Request) -> Response:
@@ -1843,10 +1967,9 @@ async def test_asgi_shared_receive_and_disconnect():
         async def gen():
             try:
                 yield prefix + b":1\n"
-                first_chunk_sent.set()
-                for idx in range(2, 50):
-                    await asyncio.sleep(0.02)
-                    yield f"{idx}\n".encode()
+                await peer_closed.wait()
+                yield b"2\n"
+                await asyncio.Future()
             finally:
                 tcp_cleaned.set()
 
@@ -1868,7 +1991,6 @@ async def test_asgi_shared_receive_and_disconnect():
                         data = await reader.read(4096)
                         conn.receive_data(data)
                         if not data:
-                            await in_queue.put({"type": "http.disconnect"})
                             return
                     elif isinstance(event, h11.Data):
                         await in_queue.put(
@@ -1882,8 +2004,11 @@ async def test_asgi_shared_receive_and_disconnect():
                         await in_queue.put(
                             {"type": "http.request", "body": b"", "more_body": False}
                         )
-            except Exception:
-                await in_queue.put({"type": "http.disconnect"})
+            except (ConnectionError, h11.RemoteProtocolError):
+                pass
+            finally:
+                peer_closed.set()
+                in_queue.put_nowait({"type": "http.disconnect"})
 
         # Wait for Request event first.
         while True:
@@ -1896,7 +2021,7 @@ async def test_asgi_shared_receive_and_disconnect():
         pump_task = asyncio.create_task(pump())
         scope = {
             "type": "http",
-            "asgi": {"version": "3.0"},
+            "asgi": {"version": "3.0", "spec_version": "2.5"},
             "http_version": "1.1",
             "method": req_ev.method.decode(),
             "path": req_ev.target.decode(),
@@ -1904,6 +2029,8 @@ async def test_asgi_shared_receive_and_disconnect():
         }
 
         async def send(message: Message) -> None:
+            if peer_closed.is_set():
+                raise ConnectionResetError("TCP peer closed")
             if message["type"] == "http.response.start":
                 writer.write(
                     conn.send(
@@ -1921,12 +2048,16 @@ async def test_asgi_shared_receive_and_disconnect():
             await writer.drain()
 
         try:
-            await app(scope, in_queue.get, send)
-        except (ConnectionError, h11.LocalProtocolError):
-            pass
-        finally:
-            pump_task.cancel()
-            writer.close()
+            try:
+                await app(scope, in_queue.get, send)
+            finally:
+                pump_task.cancel()
+                writer.close()
+                await asyncio.gather(
+                    pump_task, writer.wait_closed(), return_exceptions=True
+                )
+        except ConnectionResetError:
+            send_failed.set()
 
     server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -1936,12 +2067,14 @@ async def test_asgi_shared_receive_and_disconnect():
             b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi"
         )
         await writer.drain()
-        data = await asyncio.wait_for(reader.read(4096), timeout=2)
-        assert b"HTTP/1.1 200" in data
-        await asyncio.wait_for(first_chunk_sent.wait(), timeout=2)
-        writer.close()
-        await writer.wait_closed()
-        await asyncio.wait_for(tcp_cleaned.wait(), timeout=2)
+        try:
+            data = await asyncio.wait_for(reader.readuntil(b"hi:1\n"), timeout=2)
+            assert b"HTTP/1.1 200" in data
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        await asyncio.wait_for(send_failed.wait(), timeout=2)
+        assert tcp_cleaned.is_set()
     finally:
         server.close()
         await server.wait_closed()

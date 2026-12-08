@@ -1,5 +1,7 @@
 # ASGI (Asynchronous Server Gateway Interface)
 
+BáiZé targets ASGI Core 3.0 and the ASGI HTTP/WebSocket sub-specification 2.5.
+
 ## HTTPConnection
 
 ```{eval-rst}
@@ -15,6 +17,8 @@
    :members:
    :undoc-members:
 ```
+
+`Request` reads from `receive` directly, so the request body can be read while the response is streamed. Before reading the body, `Request.is_disconnected()` buffers at most one unread `http.request` frame. While that frame is buffered, further probes defer checking for disconnect until it is read.
 
 ## Response
 
@@ -66,6 +70,8 @@
 .. autoclass:: baize.asgi.StreamResponse
    :show-inheritance:
 ```
+
+On a closed connection, `send()` raises an `OSError` subclass. This triggers cleanup in `StreamingResponse` and `NextResponse`, and the exception propagates to the ASGI server. An idle stream without pings may wait for its next `send()` or for the server to cancel the task.
 
 ## FileResponse
 
@@ -143,23 +149,17 @@ If the built-in types are not enough, then you only need to write a class that i
 .. autofunction:: baize.asgi.decorator
 ```
 
-### share_receive
-
-```{eval-rst}
-.. autofunction:: baize.asgi.share_receive
-```
-
 ### middleware
 
 ```{eval-rst}
 .. autofunction:: baize.asgi.middleware
 ```
 
-`@request_response`, `@middleware`, and `NextResponse.from_app()` preserve repeated `Set-Cookie` headers (access all values via `headers.getlist(...)` or `headers.multi_items()`), stream responses incrementally, and wrap `receive` with `share_receive(receive)` so request body readers and disconnect listeners share a bounded coordinator without dropping body frames. Boundaries to keep in mind:
+`@request_response`, `@middleware`, and `NextResponse.from_app()` preserve repeated `Set-Cookie` headers and stream responses incrementally. Access all header values via `headers.getlist(...)` or `headers.multi_items()`.
 
-- **Custom header subclasses**: `Headers` / `MutableHeaders` subclasses overriding read hooks have their filtered view respected without re-expanding hidden values. On third-party containers whose `items()` does not delegate to `__iter__()` / `__getitem__()`, override `items()` or `multi_items()` consistently; subclasses overriding only `__getitem__()` use conservative scalar lookup.
-- **Disconnect & ASGI 2.3**: `StreamResponse` and `SendEventResponse` observe `http.disconnect` via `wait_close(receive)` and stop cooperatively between yielded chunks (or immediately when `send()` raises on ASGI 2.4+). On ASGI 2.3 servers where `send()` does not raise on disconnect, an idle `StreamResponse` blocked mid-`await` and `NextResponse` itself are not actively cancelled. `@middleware` / `NextResponse.from_app()` runs the downstream app in a child task, so `ContextVar` mutations inside downstream do not propagate back.
-- **`share_receive` boundaries**: Raw ASGI apps combining `Request` with streaming responses should call `receive = share_receive(receive)` explicitly; closures capturing the raw `receive` beforehand cannot be coordinated. To preserve backpressure, `share_receive` buffers at most one non-empty `http.request` chunk (or peeks past one leading empty `more_body=True` frame), so an unread upload body can defer disconnect observation until the body is read or `send()` fails.
+`Headers` and `MutableHeaders` subclasses can override read hooks to expose a filtered view. For third-party containers, override `items()` or `multi_items()` to reflect the filtered view if `items()` bypasses `__iter__()` and `__getitem__()`. Subclasses overriding only `__getitem__()` use conservative scalar lookup.
+
+`@middleware` and `NextResponse.from_app()` run the downstream app in a child task. Changes to `ContextVar` values in that task stay local to the task.
 
 ### websocket_session
 

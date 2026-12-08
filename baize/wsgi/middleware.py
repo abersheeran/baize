@@ -3,6 +3,7 @@ import functools
 import queue
 import threading
 import types
+import weakref
 from collections import deque
 from collections.abc import (
     Callable,
@@ -19,6 +20,39 @@ from ..datastructures import Headers, MutableHeaders
 from ..typing import Environ, ExcInfo, StartResponse, WSGIApp
 from .requests import Request
 from .responses import Response, StatusStringMapping, StreamingResponse
+
+
+class _StreamClosed(BaseException):
+    pass
+
+
+def _close_all(
+    *iterables: object,
+    on_close: Optional[Callable[[], None]] = None,
+    ignore_stream_closed: bool = False,
+    suppress_errors: bool = False,
+) -> None:
+    def close_worker_iterable(close: Callable[[], Any]) -> None:
+        try:
+            close()
+        except _StreamClosed:
+            pass
+
+    with ExitStack() as stack:
+        if on_close is not None:
+            stack.callback(on_close)
+        for index, iterable in enumerate(iterables):
+            if any(iterable is later for later in iterables[index + 1 :]):
+                continue
+            close = getattr(iterable, "close", None)
+            if close is not None:
+                if ignore_stream_closed:
+                    stack.callback(close_worker_iterable, close)
+                else:
+                    stack.callback(close)
+        if suppress_errors:
+            with suppress(Exception):
+                stack.close()
 
 
 class NextRequest(Request, MutableMapping[str, Any]):
@@ -63,16 +97,7 @@ class _ClosingIterator(Iterator[bytes]):
         if self._closed:
             return
         self._closed = True
-        with ExitStack() as stack:
-            if self._on_close is not None:
-                stack.callback(self._on_close)
-            close_iterable = getattr(self._iterable, "close", None)
-            if close_iterable is not None:
-                stack.callback(close_iterable)
-            if self._iterator is not self._iterable:
-                close_iterator = getattr(self._iterator, "close", None)
-                if close_iterator is not None:
-                    stack.callback(close_iterator)
+        _close_all(self._iterable, self._iterator, on_close=self._on_close)
 
 
 def ensure_next(iterable: Iterable[bytes]) -> _ClosingIterator:
@@ -262,14 +287,7 @@ class NextResponse(StreamingResponse[bytes]):
         if self._closed:
             return
         self._closed = True
-        iterables = (self._origin_iterable, self.iterable, self._iterator)
-        with ExitStack() as stack:
-            for index, iterable in enumerate(iterables):
-                if any(iterable is later for later in iterables[index + 1 :]):
-                    continue
-                close = getattr(iterable, "close", None)
-                if close is not None:
-                    stack.callback(close)
+        _close_all(self._origin_iterable, self.iterable, self._iterator)
 
     def __call__(
         self, environ: Environ, start_response: StartResponse
@@ -326,11 +344,13 @@ class NextResponse(StreamingResponse[bytes]):
             raise
 
 
-class _StreamClosed(BaseException):
-    pass
-
-
 _STOP = object()
+
+
+def _abort_worker(closed: threading.Event, to_worker: queue.Queue[Any]) -> None:
+    if not closed.is_set():
+        closed.set()
+        to_worker.put(_STOP)
 
 
 def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGIApp:
@@ -406,23 +426,12 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
                     return
                 iter_closed = True
 
-                def invoke(fn: Callable[[], Any]) -> None:
-                    try:
-                        fn()
-                    except _StreamClosed:
-                        pass
-
-                with ExitStack() as stack:
-                    for obj in (
-                        app_iter,
-                        None if iterator is app_iter else iterator,
-                    ):
-                        fn = getattr(obj, "close", None)
-                        if fn is not None:
-                            stack.callback(invoke, fn)
-                    if suppress_errors:
-                        with suppress(Exception):
-                            stack.close()
+                _close_all(
+                    app_iter,
+                    iterator,
+                    ignore_stream_closed=True,
+                    suppress_errors=suppress_errors,
+                )
 
             try:
                 if closed.is_set():
@@ -530,9 +539,7 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
                     exc_info = None
 
         def stop_worker() -> None:
-            if not closed.is_set():
-                closed.set()
-                to_worker.put(_STOP)
+            _abort_worker(closed, to_worker)
             if thread.is_alive():
                 thread.join(timeout=close_timeout)
 
@@ -555,46 +562,34 @@ def stream_write(app: WSGIApp, *, close_timeout: Optional[float] = None) -> WSGI
             stop_worker()
             raise
 
-        class _StreamBody(Iterator[bytes]):
-            def __init__(self, first_chunk: Any) -> None:
-                self._closed = False
-                self._prefetched = first_chunk
-
-            def __iter__(self) -> "_StreamBody":
-                return self
-
-            def __next__(self) -> bytes:
-                if self._closed:
-                    raise StopIteration
-                if self._prefetched is not _MISSING:
-                    chunk, self._prefetched = self._prefetched, _MISSING
-                    return chunk
+        def body() -> Iterator[bytes]:
+            nonlocal prefetched
+            if prefetched is not _MISSING:
+                yield prefetched
+                prefetched = _MISSING
+            while True:
                 kind, payload = pull(resume=True)
                 if kind == "chunk":
-                    return payload
-                self.close()
-                if kind == "error":
+                    yield payload
+                    del payload
+                elif kind == "error":
                     if isinstance(payload, StopIteration):
                         raise RuntimeError(
                             "WSGI application raised StopIteration"
                         ) from payload
                     raise payload
-                raise StopIteration
-
-            def close(self) -> None:
-                if self._closed:
+                else:
                     return
-                self._closed = True
-                stop_worker()
-                if not thread.is_alive() and close_error:
-                    raise close_error[0]
 
-            def __del__(self) -> None:
-                if not self._closed:
-                    closed.set()
-                    to_worker.put(_STOP)
+        def close_worker() -> None:
+            finalizer.detach()
+            stop_worker()
+            if not thread.is_alive() and close_error:
+                raise close_error[0]
 
-        return _StreamBody(prefetched)
+        result = _ClosingIterator(body(), close_worker)
+        finalizer = weakref.finalize(result, _abort_worker, closed, to_worker)
+        return result
 
     return wsgi
 
