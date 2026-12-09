@@ -11,6 +11,7 @@ from typing import (
     AsyncIterable,
     Dict,
     Generic,
+    Iterable,
     Mapping,
     Optional,
     Sequence,
@@ -60,7 +61,7 @@ class SmallResponse(Response, abc.ABC, Generic[_ContentType]):
         self,
         content: _ContentType,
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         media_type: Optional[str] = None,
         charset: Optional[str] = None,
     ) -> None:
@@ -109,7 +110,7 @@ class JSONResponse(SmallResponse[Any]):
         self,
         content: Any,
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         **kwargs: Any,
     ) -> None:
         self.json_kwargs: Dict[str, Any] = {
@@ -131,7 +132,7 @@ class RedirectResponse(Response):
         self,
         url: Union[str, URL],
         status_code: int = 307,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
     ) -> None:
         super().__init__(status_code=status_code, headers=headers)
         self.headers["location"] = iri_to_uri(str(url))
@@ -142,37 +143,25 @@ class StreamingResponse(Response, abc.ABC, Generic[_ContentType]):
         self,
         iterable: AsyncIterable[_ContentType],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
     ) -> None:
         super().__init__(status_code, headers)
         self.iterable = iterable
-        self._client_closed = False
 
     @abc.abstractmethod
     async def render_stream(self) -> AsyncGenerator[bytes, None]:
         raise NotImplementedError
         yield
 
-    async def wait_close(self, receive: Receive) -> None:
-        while not self._client_closed:
-            message = await receive()
-            self._client_closed = message["type"] == "http.disconnect"
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         await send_http_start(send, self.status_code, self.list_headers(as_bytes=True))
-        wait_close_future = asyncio.ensure_future(self.wait_close(receive))
         generator = self.render_stream()
         try:
-            while not self._client_closed:
-                chunk = await generator.asend(None)
+            async for chunk in generator:
                 await send_http_body(send, chunk, more_body=True)
-        except StopAsyncIteration:
-            pass
         finally:
-            wait_close_future.cancel()
             await generator.aclose()
-
-        return await send_http_body(send)
+        await send_http_body(send)
 
 
 class StreamResponse(StreamingResponse[bytes]):
@@ -180,7 +169,7 @@ class StreamResponse(StreamingResponse[bytes]):
         self,
         iterable: AsyncIterable[bytes],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         content_type: str = "application/octet-stream",
     ) -> None:
         super().__init__(iterable, status_code, headers)
@@ -200,7 +189,7 @@ class SendEventResponse(StreamingResponse[ServerSentEvent]):
     """
     Server-sent events response.
 
-    When the cilent closes the connection, the generator will be closed.
+    A failed send closes the generator.
     Use `try-finally` to clean up resources.
 
     ```python
@@ -225,58 +214,74 @@ class SendEventResponse(StreamingResponse[ServerSentEvent]):
         self,
         iterable: AsyncIterable[ServerSentEvent],
         status_code: int = 200,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         *,
         ping_interval: float = 3,
         charset: str = "utf-8",
     ) -> None:
-        if headers:
-            headers = {**self.required_headers, **headers}
-        else:
-            headers = dict(self.required_headers)
-        headers["Content-Type"] += f"; charset={charset}"
         super().__init__(iterable, status_code, headers)
+        for key, value in self.required_headers.items():
+            self.headers.setdefault(key, value)
+        self.headers["Content-Type"] += f"; charset={charset}"
         self.ping_interval = ping_interval
         self.charset = charset
 
     async def render_stream(self) -> AsyncGenerator[bytes, None]:
         q: "asyncio.Queue[ServerSentEvent | None]" = asyncio.Queue(maxsize=1)
 
-        should_stop = False
+        closing = False
 
         async def push() -> None:
-            nonlocal should_stop
-
             try:
                 i = self.iterable.__aiter__()
 
-                while not should_stop:
+                while not closing:
                     try:
                         await q.put(await i.__anext__())
                     except StopAsyncIteration:
-                        should_stop = True
+                        break
             finally:
-                await q.put(None)
-                g = self.iterable
-                if hasattr(g, "aclose"):
-                    await g.aclose()  # type: ignore
+                try:
+                    if not closing:
+                        await q.put(None)
+                finally:
+                    g = self.iterable
+                    if hasattr(g, "aclose"):
+                        await g.aclose()  # type: ignore
 
         push_future = asyncio.ensure_future(push())
 
         try:
             while not (push_future.done() and q.empty()):
-                try:
-                    event = await asyncio.wait_for(q.get(), timeout=self.ping_interval)
-                    if event is None:
-                        break
-                    yield build_bytes_from_sse(event, self.charset)
-                except asyncio.TimeoutError:
-                    yield b": ping\n\n"
+                if not q.empty():
+                    event = q.get_nowait()
+                else:
+                    getter = asyncio.ensure_future(q.get())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {getter}, timeout=self.ping_interval
+                        )
+                    except BaseException:
+                        getter.cancel()
+                        raise
+                    if not done and getter.cancel():
+                        yield b": ping\n\n"
+                        continue
+                    event = getter.result()
+                if event is None:
+                    break
+                yield build_bytes_from_sse(event, self.charset)
         finally:
-            should_stop = True
+            closing = True
             while not q.empty():
                 q.get_nowait()  # pragma: no cover
-            if not push_future.cancel():
+            if push_future.cancel():
+                await asyncio.wait({push_future})
+                if push_future.done() and not push_future.cancelled():
+                    exc = push_future.exception()
+                    if exc is not None and not isinstance(exc, Exception):
+                        raise exc
+            elif not push_future.cancelled():
                 exc = push_future.exception()
                 if exc is not None:
                     raise exc
@@ -319,7 +324,7 @@ class FileResponse(Response, FileResponseMixin):
     def __init__(
         self,
         filepath: str,
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None,
         content_type: Optional[str] = None,
         download_name: Optional[str] = None,
         stat_result: Optional[os.stat_result] = None,

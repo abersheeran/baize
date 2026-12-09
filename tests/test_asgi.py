@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 import json
 import tempfile
 from functools import partial
@@ -6,9 +7,12 @@ from inspect import cleandoc
 from pathlib import Path
 from typing import AsyncGenerator, Awaitable, Callable, Type
 
+import anyio
+import h11
 import httpx
 import pytest
 import starlette.testclient
+from starlette.responses import FileResponse as StarletteFileResponse
 from starlette.testclient import TestClient
 
 from baize.asgi import (
@@ -36,7 +40,7 @@ from baize.asgi import (
     NextRequest,
     NextResponse,
 )
-from baize.datastructures import FormData, UploadFile
+from baize.datastructures import FormData, Headers, MutableHeaders, UploadFile
 from baize.exceptions import (
     HTTPException,
     MalformedJSON,
@@ -419,6 +423,38 @@ async def test_request_is_disconnected():
 
 
 @pytest.mark.asyncio
+async def test_request_is_disconnected_before_reading_body():
+    messages = iter([{"type": "http.disconnect"}])
+
+    async def receive():
+        return next(messages)
+
+    request = Request({"type": "http"}, receive)
+    assert await request.is_disconnected()
+    with pytest.raises(ClientDisconnect):
+        await request.body
+
+
+@pytest.mark.asyncio
+async def test_request_disconnect_probe_buffers_one_frame():
+    messages = iter(
+        [
+            {"type": "http.request", "body": b"first", "more_body": False},
+            {"type": "http.disconnect"},
+        ]
+    )
+
+    async def receive():
+        return next(messages)
+
+    request = Request({"type": "http"}, receive)
+    assert not await request.is_disconnected()
+    assert not await request.is_disconnected()
+    assert await request.body == b"first"
+    assert await request.is_disconnected()
+
+
+@pytest.mark.asyncio
 async def test_request_cookies():
     async def app(scope, receive, send):
         request = Request(scope, receive)
@@ -649,6 +685,63 @@ async def test_stream_response():
     ) as client:
         response = await client.get("/")
         assert response.content == b"".join(str(i).encode("utf-8") for i in range(10))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response_class, chunk, close_error",
+    [
+        pytest.param(StreamResponse, b"hello", None, id="stream"),
+        pytest.param(SendEventResponse, ServerSentEvent(data="hello"), None, id="sse"),
+        pytest.param(
+            SendEventResponse,
+            ServerSentEvent(data="hello"),
+            ValueError("close error"),
+            id="sse-close-error",
+        ),
+    ],
+)
+async def test_streaming_response_send_disconnect(response_class, chunk, close_error):
+    cleaned = asyncio.Event()
+    disconnect = ConnectionResetError("client disconnected")
+
+    async def generator():
+        try:
+            while True:
+                yield chunk
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+            if close_error is not None:
+                raise close_error
+
+    async def receive():
+        pytest.fail("Streaming responses should not read from receive()")
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            assert message["more_body"]
+            raise disconnect
+
+    response = response_class(generator())
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.5"}}
+    with pytest.raises(ConnectionResetError) as exc_info:
+        await asyncio.wait_for(response(scope, receive, send), timeout=2)
+    assert exc_info.value is disconnect
+    assert cleaned.is_set()
+
+
+@pytest.mark.asyncio
+async def test_stream_response_propagates_application_oserror():
+    error = FileNotFoundError("missing stream source")
+
+    async def generator():
+        yield b"first"
+        raise error
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        await _run_asgi(StreamResponse(generator()))
+    assert exc_info.value is error
 
 
 README = """\
@@ -1389,3 +1482,672 @@ async def test_next_request():
     ) as client:
         with pytest.raises(RuntimeError):
             await client.post("/", content="hello")
+
+
+async def _run_asgi(app, *, scope=None, messages=None):
+    req_scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.5"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "headers": [],
+    }
+    if scope:
+        req_scope.update(scope)
+    queue = list(
+        messages or [{"type": "http.request", "body": b"", "more_body": False}]
+    )
+    sent = []
+    done = asyncio.Event()
+
+    async def receive():
+        if queue:
+            return queue.pop(0)
+        await done.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    try:
+        await app(req_scope, receive, send)
+    finally:
+        done.set()
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = b"".join(
+        m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+    )
+    return start["status"], start.get("headers", []), body
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_core_protocol():
+    @middleware
+    async def passthrough(request, next_call):
+        return await next_call(request)
+
+    # Non-HTTP scopes pass straight through untouched.
+    for scope_type in ("lifespan", "websocket"):
+        seen = []
+
+        async def raw_app(scope, receive, send):
+            seen.append(scope["type"])
+
+        await passthrough(raw_app)({"type": scope_type}, None, None)  # type: ignore[arg-type]
+        assert seen == [scope_type]
+
+    # Stacked middleware enforces streaming backpressure and awaits post-response work.
+    produced = []
+    post_done = False
+
+    async def streaming_app(scope, receive, send):
+        nonlocal post_done
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        for idx in range(8):
+            produced.append(idx)
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": f"{idx}-".encode(),
+                    "more_body": idx < 7,
+                }
+            )
+        post_done = True
+
+    first_chunk = asyncio.Event()
+    proceed = asyncio.Event()
+    body_parts = []
+
+    async def slow_send(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            body_parts.append(message["body"])
+            if len(body_parts) == 1:
+                first_chunk.set()
+                await proceed.wait()
+
+    task = asyncio.create_task(
+        passthrough(passthrough(streaming_app))(
+            {"type": "http", "method": "GET", "path": "/", "headers": []},
+            lambda: asyncio.sleep(10, result={"type": "http.disconnect"}),
+            slow_send,
+        )
+    )
+    try:
+        await asyncio.wait_for(first_chunk.wait(), timeout=2)
+        await asyncio.sleep(0.02)
+        assert len(produced) <= 5  # Bounded by PipeStream 1-slot per layer.
+        proceed.set()
+        await asyncio.wait_for(task, timeout=2)
+    finally:
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert b"".join(body_parts) == b"0-1-2-3-4-5-6-7-"
+    assert post_done
+
+    # Post-response errors surface from wait().
+    async def post_error_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+        raise RuntimeError("post boom")
+
+    with pytest.raises(RuntimeError, match="post boom"):
+        await _run_asgi(passthrough(post_error_app))
+
+    # Protocol violations raise RuntimeError.
+    async def no_start(scope, receive, send):
+        return
+
+    async def dup_start(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    async def body_before_start(scope, receive, send):
+        await send({"type": "http.response.body", "body": b"x"})
+
+    async def bad_type(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.unknown"})
+
+    for bad_app in (no_start, dup_start, body_before_start, bad_type):
+        with pytest.raises(RuntimeError):
+            await _run_asgi(passthrough(bad_app))
+
+    # Early abort, replaced iterable, discarded NextResponse, and send failure clean up downstream.
+    cleaned = []
+
+    async def infinite_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        try:
+            while True:
+                await send(
+                    {"type": "http.response.body", "body": b"x", "more_body": True}
+                )
+        finally:
+            cleaned.append("app")
+
+    @middleware
+    async def replace_iter(request, next_call):
+        resp = await next_call(request)
+
+        async def replacement():
+            try:
+                yield b"replaced"
+            finally:
+                cleaned.append("replacement")
+
+        resp.iterable = replacement()
+        return resp
+
+    _, _, body = await _run_asgi(replace_iter(infinite_app))
+    assert body == b"replaced"
+    assert set(cleaned) == {"app", "replacement"}
+
+    cleaned.clear()
+
+    @middleware
+    async def discard(request, next_call):
+        await next_call(request)
+        return PlainTextResponse("short")
+
+    _, _, body = await _run_asgi(discard(infinite_app))
+    assert body == b"short"
+    assert cleaned == ["app"]
+
+    cleaned.clear()
+
+    async def failing_send(message):
+        if message["type"] == "http.response.body":
+            raise ConnectionResetError("client gone")
+
+    with pytest.raises(ConnectionResetError):
+        await passthrough(infinite_app)(
+            {"type": "http", "method": "GET", "path": "/", "headers": []},
+            lambda: asyncio.sleep(10, result={"type": "http.disconnect"}),
+            failing_send,
+        )
+    assert cleaned == ["app"]
+
+    # Concurrent gather(next_call, next_call) failing before start cancels sibling downstream,
+    # and an escaped next_call cannot spawn downstream work after middleware cleanup.
+    second_entered = asyncio.Event()
+    blocked = asyncio.Event()
+    gather_closed = []
+    producers = []
+
+    async def concurrent_app(scope, receive, send):
+        idx = len(producers)
+        producers.append(asyncio.current_task())
+        try:
+            if idx == 0:
+                await second_entered.wait()
+                raise ValueError("first failed before start")
+            second_entered.set()
+            await blocked.wait()
+        finally:
+            gather_closed.append(idx)
+
+    @middleware
+    async def gather_mw(request, next_call):
+        await asyncio.gather(next_call(request), next_call(request))
+        return PlainTextResponse("unreachable")
+
+    with pytest.raises(ValueError, match="first failed before start"):
+        await asyncio.wait_for(_run_asgi(gather_mw(concurrent_app)), timeout=2)
+    assert len(producers) == 2 and all(t.done() for t in producers)
+    assert producers[1].cancelled()
+    assert sorted(gather_closed) == [0, 1]
+
+    late_call = None
+
+    @middleware
+    async def escape_mw(request, next_call):
+        nonlocal late_call
+        late_call = lambda: next_call(request)  # noqa: E731
+        return PlainTextResponse("done")
+
+    async def must_not_start(scope, receive, send):
+        raise AssertionError("late next_call started downstream")
+
+    assert (await _run_asgi(escape_mw(must_not_start)))[2] == b"done"
+    with pytest.raises(RuntimeError, match="after middleware cleanup"):
+        await late_call()
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_extensions_and_headers(tmp_path):
+    target = tmp_path / "hello.txt"
+    target.write_bytes(b"hello-file")
+
+    # Downstream FileResponse / StarletteFileResponse fall back to body streaming
+    # while Router scope["path_params"] still propagates back and outer extensions survive.
+    seen_params = {}
+
+    @request_response
+    async def file_view(request: Request) -> Response:
+        return FileResponse(str(target))
+
+    router = Router(("/files/{name}", file_view))
+
+    @middleware
+    async def inspect_mw(request, next_call):
+        resp = await next_call(request)
+        seen_params.update(request.path_params)
+        resp.headers["X-MW"] = "1"
+        return resp
+
+    extensions = {
+        "http.response.zerocopysend": {},
+        "http.response.pathsend": {},
+        "tls": {"version": "1.3"},
+    }
+    scope = {"path": "/files/hello.txt", "extensions": extensions}
+    status, headers, body = await _run_asgi(inspect_mw(router), scope=scope)
+    assert status == 200
+    assert body == b"hello-file"
+    assert seen_params == {"name": "hello.txt"}
+    assert dict(headers)[b"x-mw"] == b"1"
+    assert "http.response.zerocopysend" in extensions
+
+    # Starlette FileResponse with pathsend also falls back through middleware.
+    starlette_app = StarletteFileResponse(str(target))
+    status, headers, body = await _run_asgi(
+        inspect_mw(starlette_app), scope={"extensions": dict(extensions)}
+    )
+    assert status == 200 and body == b"hello-file"
+
+    # Repeated Set-Cookie, HTTP/2 Cookie, SendEventResponse, and filtered Headers subclasses.
+    c1 = "a=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/"
+    c2 = "b=2; HttpOnly"
+
+    @request_response
+    async def cookie_view(request: Request) -> Response:
+        assert request.headers["cookie"] == "k1=v1; k2=v2"
+        resp = PlainTextResponse("ok")
+        resp.headers.append("Set-Cookie", c1)
+        resp.headers.append("Set-Cookie", c2)
+        return resp
+
+    @middleware
+    async def add_cookie(request, next_call):
+        resp = await next_call(request)
+        resp.headers.append("Set-Cookie", "mw=1")
+        return resp
+
+    _, raw_headers, body = await _run_asgi(
+        add_cookie(cookie_view),
+        scope={"headers": [(b"cookie", b"k1=v1"), (b"cookie", b"k2=v2")]},
+    )
+    assert body == b"ok"
+    assert [v.decode() for k, v in raw_headers if k == b"set-cookie"] == [
+        c1,
+        c2,
+        "mw=1",
+    ]
+
+    async def sse_gen():
+        yield ServerSentEvent(data="ok")
+
+    sse = SendEventResponse(
+        sse_gen(), headers=Headers([("Set-Cookie", c1), ("Set-Cookie", c2)])
+    )
+    _, sse_headers, _ = await _run_asgi(sse)
+    assert [v.decode() for k, v in sse_headers if k == b"set-cookie"] == [c1, c2]
+
+    class FilteredHttpx(httpx.Headers):
+        def items(self):
+            return [(k, v) for k, v in super().items() if k != "x-secret"]
+
+    class FilteredMutable(MutableHeaders):
+        def items(self):
+            return [(k, v) for k, v in super().items() if k != "x-secret"]
+
+    resp = PlainTextResponse(
+        "ok", headers=FilteredHttpx([("X-Secret", "drop"), ("X-Public", "keep")])
+    )
+    _, filtered_headers, _ = await _run_asgi(resp)
+    header_keys = [k for k, _ in filtered_headers]
+    assert b"x-secret" not in header_keys and b"x-public" in header_keys
+
+    resp2 = PlainTextResponse("ok")
+    resp2.headers = FilteredMutable([("X-Secret", "drop"), ("X-Public", "keep")])
+    _, filtered_headers2, _ = await _run_asgi(resp2)
+    header_keys2 = [k for k, _ in filtered_headers2]
+    assert b"x-secret" not in header_keys2 and b"x-public" in header_keys2
+
+
+@pytest.mark.asyncio
+async def test_asgi_duplex_streaming():
+    @middleware
+    async def passthrough(request, next_call):
+        return await next_call(request)
+
+    # Duplex streaming upload + StreamResponse through @middleware without losing body frames,
+    # including leading empty more_body=True preamble and non-consuming is_disconnected().
+    @request_response
+    async def echo_duplex(request: Request) -> Response:
+        assert not await request.is_disconnected()
+
+        async def gen():
+            async for chunk in request.stream():
+                if chunk:
+                    yield chunk.upper()
+
+        return StreamResponse(gen())
+
+    _, _, body = await _run_asgi(
+        passthrough(echo_duplex),
+        scope={"method": "POST"},
+        messages=[
+            {"type": "http.request", "body": b"", "more_body": True},
+            {"type": "http.request", "body": b"hel", "more_body": True},
+            {"type": "http.request", "body": b"lo", "more_body": False},
+        ],
+    )
+    assert body == b"HELLO"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("middleware_probe", [False, True])
+async def test_asgi_raw_duplex_streaming(middleware_probe):
+    @middleware
+    async def probe(request, next_call):
+        assert not await request.is_disconnected()
+        return await next_call(request)
+
+    async def raw_duplex(scope, receive, send):
+        req = Request(scope, receive, send)
+
+        async def gen():
+            yield (await req.body).upper()
+
+        await StreamResponse(gen())(scope, receive, send)
+
+    _, _, body = await _run_asgi(
+        probe(raw_duplex) if middleware_probe else raw_duplex,
+        scope={"method": "POST"},
+        messages=[{"type": "http.request", "body": b"raw", "more_body": False}],
+    )
+    assert body == b"RAW"
+
+    if middleware_probe:
+
+        @middleware
+        async def probe_disconnected(request, next_call):
+            assert await request.is_disconnected()
+            return await next_call(request)
+
+        @request_response
+        async def read_body(request: Request) -> Response:
+            await request.body
+            return PlainTextResponse("unreachable")
+
+        with pytest.raises(ClientDisconnect):
+            await _run_asgi(
+                probe_disconnected(read_body),
+                scope={"method": "POST"},
+                messages=[{"type": "http.disconnect"}],
+            )
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_sse_disconnect():
+    @middleware
+    async def passthrough(request, next_call):
+        return await next_call(request)
+
+    var: ContextVar[str] = ContextVar("asgi_stream_var", default="unset")
+    stream_cleaned = asyncio.Event()
+    chunks_sent = []
+
+    @request_response
+    async def sse_view(request: Request) -> Response:
+        async def gen():
+            try:
+                assert var.get() == "outer"
+                with anyio.CancelScope():
+                    idx = 0
+                    while True:
+                        yield ServerSentEvent(data=str(idx))
+                        idx += 1
+                        await asyncio.sleep(0)
+            except (asyncio.CancelledError, GeneratorExit):
+                await asyncio.sleep(0)
+                stream_cleaned.set()
+                raise
+
+        return SendEventResponse(gen(), ping_interval=0.05)
+
+    async def receive():
+        pytest.fail("Streaming responses should not read from receive()")
+
+    async def capture_send(message):
+        if len(chunks_sent) == 2:
+            raise ConnectionResetError("client disconnected")
+        if message["type"] == "http.response.body" and message.get("body"):
+            chunks_sent.append(message["body"])
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.5"},
+        "method": "GET",
+        "path": "/",
+        "headers": [],
+    }
+
+    token = var.set("outer")
+    try:
+        with pytest.raises(ConnectionResetError, match="client disconnected"):
+            await asyncio.wait_for(
+                passthrough(sse_view)(scope, receive, capture_send), timeout=2
+            )
+    finally:
+        var.reset(token)
+    assert stream_cleaned.is_set()
+    assert len(chunks_sent) == 2
+
+    # Idle SSE waiting on ping_interval also cancels and cleans up deterministically.
+    idle_cleaned = asyncio.Event()
+    idle_chunks = []
+
+    @request_response
+    async def idle_sse_view(request: Request) -> Response:
+        async def gen():
+            try:
+                assert var.get() == "outer"
+                with anyio.CancelScope():
+                    yield ServerSentEvent(data="0")
+                    await asyncio.Future()
+            except (asyncio.CancelledError, GeneratorExit):
+                await asyncio.sleep(0)
+                idle_cleaned.set()
+                raise
+
+        return SendEventResponse(gen(), ping_interval=0.01)
+
+    async def fail_on_ping(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            if message["body"] == b": ping\n\n":
+                raise ConnectionResetError("client disconnected on ping")
+            idle_chunks.append(message["body"])
+
+    token = var.set("outer")
+    try:
+        with pytest.raises(ConnectionResetError, match="client disconnected on ping"):
+            await asyncio.wait_for(
+                passthrough(idle_sse_view)(scope, receive, fail_on_ping), timeout=2
+            )
+    finally:
+        var.reset(token)
+    assert idle_cleaned.is_set()
+    assert idle_chunks == [b"data: 0\n\n"]
+
+    # Downstream send() on an already-closed middleware pipe raises OSError (ASGI 2.5).
+    downstream_errors: list[BaseException] = []
+
+    async def ignore_cancel_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        try:
+            while True:
+                await send(
+                    {"type": "http.response.body", "body": b"x", "more_body": True}
+                )
+        except asyncio.CancelledError:
+            try:
+                await send(
+                    {"type": "http.response.body", "body": b"late", "more_body": True}
+                )
+            except BaseException as exc:
+                downstream_errors.append(exc)
+                raise
+
+    seen = 0
+
+    async def fail_second_chunk(message):
+        nonlocal seen
+        if message["type"] == "http.response.body" and message.get("body"):
+            if seen == 1:
+                raise ConnectionResetError("outer disconnect")
+            seen += 1
+
+    with pytest.raises(ConnectionResetError, match="outer disconnect"):
+        await asyncio.wait_for(
+            passthrough(ignore_cancel_app)(scope, receive, fail_second_chunk), timeout=2
+        )
+    assert len(downstream_errors) == 1
+    assert isinstance(downstream_errors[0], ConnectionResetError)
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_tcp_disconnect():
+    @middleware
+    async def passthrough(request, next_call):
+        return await next_call(request)
+
+    tcp_cleaned = asyncio.Event()
+    peer_closed = asyncio.Event()
+    send_failed = asyncio.Event()
+
+    @request_response
+    async def tcp_stream(request: Request) -> Response:
+        prefix = await request.body
+
+        async def gen():
+            try:
+                yield prefix + b":1\n"
+                await peer_closed.wait()
+                yield b"2\n"
+                await asyncio.Future()
+            finally:
+                tcp_cleaned.set()
+
+        return StreamResponse(gen())
+
+    app = passthrough(tcp_stream)
+
+    async def handle_conn(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        conn = h11.Connection(h11.SERVER)
+        in_queue: asyncio.Queue[Message] = asyncio.Queue()
+
+        async def pump() -> None:
+            try:
+                while True:
+                    event = conn.next_event()
+                    if event is h11.NEED_DATA:
+                        data = await reader.read(4096)
+                        conn.receive_data(data)
+                        if not data:
+                            return
+                    elif isinstance(event, h11.Data):
+                        await in_queue.put(
+                            {
+                                "type": "http.request",
+                                "body": bytes(event.data),
+                                "more_body": True,
+                            }
+                        )
+                    elif isinstance(event, h11.EndOfMessage):
+                        await in_queue.put(
+                            {"type": "http.request", "body": b"", "more_body": False}
+                        )
+            except (ConnectionError, h11.RemoteProtocolError):
+                pass
+            finally:
+                peer_closed.set()
+                in_queue.put_nowait({"type": "http.disconnect"})
+
+        # Wait for Request event first.
+        while True:
+            ev = conn.next_event()
+            if isinstance(ev, h11.Request):
+                req_ev = ev
+                break
+            conn.receive_data(await reader.read(4096))
+
+        pump_task = asyncio.create_task(pump())
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.5"},
+            "http_version": "1.1",
+            "method": req_ev.method.decode(),
+            "path": req_ev.target.decode(),
+            "headers": list(req_ev.headers),
+        }
+
+        async def send(message: Message) -> None:
+            if peer_closed.is_set():
+                raise ConnectionResetError("TCP peer closed")
+            if message["type"] == "http.response.start":
+                writer.write(
+                    conn.send(
+                        h11.Response(
+                            status_code=message["status"],
+                            headers=message.get("headers", []),
+                        )
+                    )
+                )
+            elif message["type"] == "http.response.body":
+                if message.get("body"):
+                    writer.write(conn.send(h11.Data(data=message["body"])))
+                if not message.get("more_body", False):
+                    writer.write(conn.send(h11.EndOfMessage()))
+            await writer.drain()
+
+        try:
+            try:
+                await app(scope, in_queue.get, send)
+            finally:
+                pump_task.cancel()
+                writer.close()
+                await asyncio.gather(
+                    pump_task, writer.wait_closed(), return_exceptions=True
+                )
+        except ConnectionResetError:
+            send_failed.set()
+
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi"
+        )
+        await writer.drain()
+        try:
+            data = await asyncio.wait_for(reader.readuntil(b"hi:1\n"), timeout=2)
+            assert b"HTTP/1.1 200" in data
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        await asyncio.wait_for(send_failed.wait(), timeout=2)
+        assert tcp_cleaned.is_set()
+    finally:
+        server.close()
+        await server.wait_closed()

@@ -5,6 +5,8 @@
 
 Powerful and exquisite WSGI/ASGI framework/toolkit. Only relies on the standard library.
 
+Supports ASGI Core 3.0 with the ASGI HTTP/WebSocket sub-specification 2.5, and WSGI 1.0 (PEP 3333).
+
 The minimize implementation of methods required in the Web framework. No redundant implementation means that you can freely customize functions without considering the conflict with baize's own implementation.
 
 Under the ASGI/WSGI protocol, the interface of the request object and the response object is almost the same, only need to add or delete `await` in the appropriate place. In addition, it should be noted that ASGI supports WebSocket but WSGI does not.
@@ -130,12 +132,7 @@ if __name__ == "__main__":
 
 ## Middleware
 
-Unlike `decorator` (which wraps view functions taking a `Request`), `middleware` wraps a WSGI or ASGI callable, such as a `Router` or a `@request_response` endpoint (placed above `@request_response`). Inside a middleware, `request` is a `NextRequest` (a mutable mapping over WSGI `environ` / ASGI `scope` whose body cannot be read directly so it remains available downstream), and `next_call(request)` invokes the wrapped callable and returns a `NextResponse`. You can also return any `Response` directly without calling `next_call` to short-circuit the request.
-
-Current limitations to keep in mind:
-
-- **WSGI**: expects the wrapped callable to return a non-empty iterator (such as a generator); reusable iterables like `list` duplicate the first chunk, and empty iterables raise an error.
-- **ASGI**: supports HTTP scopes only (`lifespan` and `websocket` scopes are not passed through), and expects the wrapped app to send a single `http.response.body` message (streaming/multi-chunk responses and stacked ASGI `@middleware` wrappers will hang).
+Unlike `decorator` (which wraps view functions taking a `Request`), `middleware` wraps a WSGI or ASGI callable, such as a `Router` or a `@request_response` endpoint (placed above `@request_response`). Inside a middleware, `request` is a `NextRequest` (a mutable mapping over WSGI `environ` / ASGI `scope` whose body cannot be read directly so it remains available downstream), and `next_call(request)` invokes the wrapped callable and returns a `NextResponse`. You can also return any `Response` directly without calling `next_call` to short-circuit the request. ASGI middleware passes non-HTTP scopes such as `lifespan` and `websocket` directly through to the wrapped application. For HTTP requests, ASGI middleware strips `http.response.*` extensions it cannot forward from the downstream `scope["extensions"]`, so applications that negotiate extensions (such as `http.response.zerocopysend` or `http.response.pathsend`) fall back to standard HTTP response bodies.
 
 A short example for WSGI middleware:
 

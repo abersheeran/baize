@@ -1,5 +1,7 @@
 # ASGI (Asynchronous Server Gateway Interface)
 
+BáiZé targets ASGI Core 3.0 and the ASGI HTTP/WebSocket sub-specification 2.5.
+
 ## HTTPConnection
 
 ```{eval-rst}
@@ -15,6 +17,8 @@
    :members:
    :undoc-members:
 ```
+
+`Request` reads from `receive` directly, so the request body can be read while the response is streamed. Before reading the body, `Request.is_disconnected()` buffers at most one unread `http.request` frame. While that frame is buffered, further probes defer checking for disconnect until it is read.
 
 ## Response
 
@@ -67,6 +71,8 @@
    :show-inheritance:
 ```
 
+On a closed connection, `send()` raises an `OSError` subclass. This triggers cleanup in `StreamingResponse` and `NextResponse`, and the exception propagates to the ASGI server. An idle stream without pings may wait for its next `send()` or for the server to cancel the task.
+
 ## FileResponse
 
 ```{eval-rst}
@@ -79,6 +85,14 @@
 ```{eval-rst}
 .. autoclass:: baize.asgi.SendEventResponse
    :show-inheritance:
+```
+
+## NextResponse
+
+```{eval-rst}
+.. autoclass:: baize.asgi.NextResponse
+   :show-inheritance:
+   :members:
 ```
 
 ## WebSocket
@@ -140,6 +154,12 @@ If the built-in types are not enough, then you only need to write a class that i
 ```{eval-rst}
 .. autofunction:: baize.asgi.middleware
 ```
+
+`@request_response`, `@middleware`, and `NextResponse.from_app()` preserve repeated `Set-Cookie` headers and stream responses incrementally. Access all header values via `headers.getlist(...)` or `headers.multi_items()`.
+
+`Headers` and `MutableHeaders` subclasses can override read hooks to expose a filtered view. For third-party containers, override `items()` or `multi_items()` to reflect the filtered view if `items()` bypasses `__iter__()` and `__getitem__()`. Subclasses overriding only `__getitem__()` use conservative scalar lookup.
+
+`@middleware` and `NextResponse.from_app()` run the downstream app in a child task. Changes to `ContextVar` values in that task stay local to the task.
 
 ### websocket_session
 

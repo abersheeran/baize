@@ -442,3 +442,286 @@ def test_mutable_multi_mapping():
     q = MutableMultiMapping([("a", "123"), ("a", "456")])
     q.update([("a", "123")])
     assert q.getlist("a") == ["123"]
+
+
+def test_headers_set_cookie_and_http2_cookie():
+    c1 = "a=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/"
+    c2 = "b=2; Expires=Thu, 22 Oct 2015 07:28:00 GMT; HttpOnly"
+
+    headers = Headers(
+        [
+            ("Set-Cookie", c1),
+            ("Set-Cookie", c2),
+            ("Cookie", "k1=v1"),
+            ("Cookie", "k2=v2"),
+            ("Accept", "text/html"),
+            ("Accept", "application/json"),
+        ]
+    )
+    assert headers["set-cookie"] == c2
+    assert headers.getlist("Set-Cookie") == [c1, c2]
+    assert headers.getlist("Missing") == []
+    assert headers["cookie"] == "k1=v1; k2=v2"
+    assert headers["accept"] == "text/html, application/json"
+    assert headers.multi_items() == [
+        ("set-cookie", c1),
+        ("set-cookie", c2),
+        ("cookie", "k1=v1; k2=v2"),
+        ("accept", "text/html, application/json"),
+    ]
+    assert headers == Headers(headers)
+    assert headers != Headers([("Set-Cookie", c2)])
+    assert c1 not in repr(headers)
+
+    mh = MutableHeaders(headers)
+    mh.append("Set-Cookie", "c=3")
+    mh.append("Cookie", "k3=v3")
+    mh.append("Accept", "*/*")
+    assert mh.getlist("set-cookie") == [c1, c2, "c=3"]
+    assert mh["cookie"] == "k1=v1; k2=v2; k3=v3"
+    assert mh["accept"] == "text/html, application/json, */*"
+
+    mh.update([("Set-Cookie", "x=1"), ("Set-Cookie", "y=2")], **{"X-New": "1"})
+    assert mh.getlist("set-cookie") == ["x=1", "y=2"]
+    assert mh["x-new"] == "1"
+
+    mh["Set-Cookie"] = "only=1"
+    assert mh.getlist("set-cookie") == ["only=1"]
+    del mh["set-cookie"]
+    assert "set-cookie" not in mh
+
+
+def test_headers_third_party_multivalue_interop():
+    from email.message import Message
+    from wsgiref.headers import Headers as WsgirefHeaders
+
+    import httpx
+    from starlette.datastructures import (
+        Headers as StarletteHeaders,
+        MutableHeaders as StarletteMutableHeaders,
+    )
+
+    from baize.datastructures import MultiMapping
+
+    c1, c2 = "a=1; Path=/", "b=2; HttpOnly"
+    raw_pairs = [
+        ("Set-Cookie", c1),
+        ("Set-Cookie", c2),
+        ("Cache-Control", "no-store"),
+        ("Cache-Control", "max-age=60"),
+    ]
+
+    hx = httpx.Headers(raw_pairs)
+    st = StarletteHeaders(raw=[(k.lower().encode(), v.encode()) for k, v in raw_pairs])
+    stm = StarletteMutableHeaders(
+        raw=[(k.lower().encode(), v.encode()) for k, v in raw_pairs]
+    )
+    mm = MultiMapping(raw_pairs)
+    wh = WsgirefHeaders(list(raw_pairs))
+    msg = Message()
+    for k, v in raw_pairs:
+        msg[k] = v
+
+    for source in (hx, st, stm, mm, wh, msg):
+        assert Headers(source).getlist("set-cookie") == [c1, c2]
+
+    mh = MutableHeaders()
+    mh.update(st)
+    assert mh.getlist("set-cookie") == [c1, c2]
+    assert mh["cache-control"] == "no-store"
+
+    mh_hx = MutableHeaders()
+    mh_hx.update(hx)
+    assert mh_hx.getlist("set-cookie") == [c1, c2]
+    assert mh_hx["cache-control"] == "no-store, max-age=60"
+
+    class KeysOnly:
+        def __init__(self, data):
+            self._data = data
+
+        def keys(self):
+            return self._data.keys()
+
+        def __getitem__(self, key):
+            return self._data[key]
+
+    assert Headers(KeysOnly({"X-One": "1"})) == Headers({"x-one": "1"})
+
+
+def test_headers_subclass_filters_never_leak():
+    import httpx
+    from starlette.datastructures import Headers as StarletteHeaders
+
+    c1, c2 = "a=1", "b=2"
+    base_pairs = [
+        ("Authorization", "Bearer secret"),
+        ("X-Public", "ok"),
+        ("Set-Cookie", c1),
+        ("Set-Cookie", c2),
+    ]
+
+    class FilterItems(MutableHeaders):
+        def items(self):
+            return [
+                (k, v)
+                for k, v in super().items()
+                if k not in ("authorization", "set-cookie")
+            ]
+
+    class OrderedFilterItems(FilterItems):
+        def __iter__(self):
+            return reversed(list(super().__iter__()))
+
+    class FilterIter(MutableHeaders):
+        def __iter__(self):
+            return (k for k in super().__iter__() if k != "authorization")
+
+    class FilterKeys(MutableHeaders):
+        def keys(self):
+            return [k for k in super().keys() if k != "authorization"]
+
+    class RedactGetItem(MutableHeaders):
+        def __getitem__(self, key):
+            if key.lower() == "authorization":
+                return "<redacted>"
+            return super().__getitem__(key)
+
+    class HideGetItem(MutableHeaders):
+        def __getitem__(self, key):
+            if key.lower() == "authorization":
+                raise KeyError(key)
+            return super().__getitem__(key)
+
+    class FilterGetlist(MutableHeaders):
+        def getlist(self, key):
+            return [] if key.lower() == "set-cookie" else super().getlist(key)
+
+    class FilterMulti(MutableHeaders):
+        def multi_items(self):
+            return [(k, v) for k, v in super().multi_items() if k != "authorization"]
+
+    class ChildItemsOverMulti(FilterMulti):
+        def items(self):
+            return [(k, v) for k, v in super().items() if k != "x-public"]
+
+    for cls in (FilterItems, OrderedFilterItems):
+        sub = cls(base_pairs)
+        assert "authorization" not in Headers(sub)
+        assert "set-cookie" not in Headers(sub)
+        assert Headers(sub)["x-public"] == "ok"
+        assert sub == Headers({"x-public": "ok"})
+
+    for cls in (FilterIter, FilterKeys):
+        sub = cls(base_pairs)
+        assert "authorization" not in Headers(sub)
+        assert Headers(sub).getlist("set-cookie") == [c1, c2]
+
+    redacted = RedactGetItem(base_pairs)
+    assert Headers(redacted)["authorization"] == "<redacted>"
+    assert "authorization" not in HideGetItem(base_pairs)
+
+    fg = FilterGetlist(base_pairs)
+    assert Headers(fg).getlist("set-cookie") == []
+    fg.append("Set-Cookie", "new=3")
+    assert fg._dict["set-cookie"] == ["new=3"]
+
+    assert "authorization" not in Headers(FilterMulti(base_pairs))
+    assert "x-public" not in Headers(ChildItemsOverMulti(base_pairs))
+
+    # Third-party container subclasses overriding items / multi_items / __iter__ / __getitem__.
+    class FilteredHttpxItems(httpx.Headers):
+        def items(self):
+            return [(k, v) for k, v in super().items() if k != "authorization"]
+
+    class OrderedFilteredHttpx(FilteredHttpxItems):
+        def __iter__(self):
+            return reversed(list(super().__iter__()))
+
+    class FilteredHttpxMulti(httpx.Headers):
+        def multi_items(self):
+            return [(k, v) for k, v in super().multi_items() if k != "authorization"]
+
+    class IterFilteredHttpx(httpx.Headers):
+        def __iter__(self):
+            return (k for k in super().__iter__() if k != "authorization")
+
+    class RedactedHttpx(httpx.Headers):
+        def __getitem__(self, key):
+            return (
+                "<redacted>"
+                if key.lower() == "authorization"
+                else super().__getitem__(key)
+            )
+
+    class IterFilteredStarlette(StarletteHeaders):
+        def __iter__(self):
+            return (k for k in super().__iter__() if k != "authorization")
+
+    class RedactedStarlette(StarletteHeaders):
+        def __getitem__(self, key):
+            return (
+                "<redacted>"
+                if key.lower() == "authorization"
+                else super().__getitem__(key)
+            )
+
+    class WerkzeugLike:
+        def __init__(self, pairs):
+            self._pairs = list(pairs)
+
+        def keys(self):
+            return [k for k, _ in self._pairs]
+
+        def items(self):
+            return list(self._pairs)
+
+        def __iter__(self):
+            return iter(self._pairs)
+
+        def __getitem__(self, key):
+            return self.getlist(key)[0]
+
+        def getlist(self, key):
+            return [v for k, v in self._pairs if k.lower() == key.lower()]
+
+    class FilteredWerkzeugIter(WerkzeugLike):
+        def __iter__(self):
+            return (
+                pair
+                for pair in super().__iter__()
+                if pair[0].lower() != "authorization"
+            )
+
+    class FilteredWerkzeugIterAndGetItem(FilteredWerkzeugIter):
+        def __getitem__(self, key):
+            return "custom" if key.lower() == "x-other" else super().__getitem__(key)
+
+    for src in (
+        FilteredHttpxItems(base_pairs),
+        OrderedFilteredHttpx(base_pairs),
+        FilteredHttpxMulti(base_pairs),
+        IterFilteredHttpx(base_pairs),
+        IterFilteredStarlette(
+            raw=[(k.lower().encode(), v.encode()) for k, v in base_pairs]
+        ),
+        FilteredWerkzeugIter(base_pairs),
+        FilteredWerkzeugIterAndGetItem(base_pairs),
+    ):
+        copied = Headers(src)
+        assert "authorization" not in copied
+        assert copied["x-public"] == "ok"
+        mh = MutableHeaders()
+        mh.update(src)
+        assert "authorization" not in mh
+
+    assert Headers(IterFilteredHttpx(base_pairs)).getlist("set-cookie") == [c1, c2]
+    assert Headers(FilteredHttpxMulti(base_pairs)).getlist("set-cookie") == [c1, c2]
+    assert Headers(RedactedHttpx(base_pairs))["authorization"] == "<redacted>"
+    assert (
+        Headers(
+            RedactedStarlette(
+                raw=[(k.lower().encode(), v.encode()) for k, v in base_pairs]
+            )
+        )["authorization"]
+        == "<redacted>"
+    )

@@ -33,11 +33,19 @@ jobs:
             os: macos-latest
           - python-version: "3.10"
             os: macos-latest
+          - python-version: 3.9
+            os: ubuntu-latest
         include:
           - python-version: 3.9
-            os: macos-13
+            os: macos-15-intel
+            macosx-deployment-target: "13.0"
+            wheel-plat-name: macosx_13_0_x86_64
           - python-version: "3.10"
-            os: macos-13
+            os: macos-15-intel
+            macosx-deployment-target: "13.0"
+            wheel-plat-name: macosx_13_0_x86_64
+          - python-version: 3.9
+            os: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -46,6 +54,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           architecture: x64
+
+      - name: Configure macOS deployment target
+        if: matrix.macosx-deployment-target != ''
+        run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macosx-deployment-target }}" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: |
@@ -70,7 +82,51 @@ jobs:
           pdm run test --cov=./baize -o log_cli=true -o log_cli_level=DEBUG
 
       - name: Build binary wheel
-        run: pdm build --no-isolation -v
+        run: pdm build --no-isolation -v ${{ matrix.wheel-plat-name && format('--config-setting=--plat-name={0}', matrix.wheel-plat-name) || '' }}
+
+      - name: Verify macOS wheel compatibility
+        if: matrix.wheel-plat-name != ''
+        env:
+          WHEEL_PLAT_NAME: ${{ matrix.wheel-plat-name }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, re, subprocess, tempfile, zipfile
+
+          def ver(s):
+              return tuple((int(p) for p in s.split("."))) + (0, 0)
+
+          plat = os.environ["WHEEL_PLAT_NAME"]
+          target = ver(os.environ["MACOSX_DEPLOYMENT_TARGET"])[:3]
+          (wheel,) = pathlib.Path("dist").glob("*.whl")
+          assert wheel.name.endswith(f"-{plat}.whl"), wheel.name
+          with zipfile.ZipFile(wheel) as zf, tempfile.TemporaryDirectory() as tmp:
+              meta = zf.read(next(n for n in zf.namelist() if n.endswith("/WHEEL"))).decode()
+              tags = [l.split(":", 1)[1].strip() for l in meta.splitlines() if l.startswith("Tag:")]
+              assert tags and all(t.endswith(f"-{plat}") for t in tags), tags
+              sos = [n for n in zf.namelist() if n.endswith(".so")]
+              assert sos, "No compiled .so extensions found"
+              for name in sos:
+                  path = zf.extract(name, tmp)
+                  archs = subprocess.check_output(["lipo", "-archs", path], text=True).strip()
+                  assert archs == "x86_64", f"{name}: {archs}"
+                  blocks = subprocess.check_output(["otool", "-l", path], text=True).split("Load command ")
+                  minos = [
+                      m.group(1)
+                      for b in blocks
+                      for cmd, pat in (
+                          ("LC_BUILD_VERSION", r"\bminos\s+([0-9.]+)"),
+                          ("LC_VERSION_MIN_MACOSX", r"\bversion\s+([0-9.]+)"),
+                      )
+                      if f"cmd {cmd}" in b and (m := re.search(pat, b))
+                  ]
+                  assert minos and all(ver(v)[:3] <= target for v in minos), f"{name}: {minos}"
+                  deps = [
+                      l.strip().split(" ", 1)[0]
+                      for l in subprocess.check_output(["otool", "-L", path], text=True).splitlines()[1:]
+                      if l.strip()
+                  ]
+                  assert all(d == "/usr/lib/libSystem.B.dylib" for d in deps), f"{name}: {deps}"
+          PY
 
   publish:
     needs: tests
@@ -87,11 +143,19 @@ jobs:
             os: macos-latest
           - python-version: "3.10"
             os: macos-latest
+          - python-version: 3.9
+            os: ubuntu-latest
         include:
           - python-version: 3.9
-            os: macos-13
+            os: macos-15-intel
+            macosx-deployment-target: "13.0"
+            wheel-plat-name: macosx_13_0_x86_64
           - python-version: "3.10"
-            os: macos-13
+            os: macos-15-intel
+            macosx-deployment-target: "13.0"
+            wheel-plat-name: macosx_13_0_x86_64
+          - python-version: 3.9
+            os: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -102,6 +166,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           architecture: x64
 
+      - name: Configure macOS deployment target
+        if: matrix.macosx-deployment-target != ''
+        run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macosx-deployment-target }}" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         run: |
           python -m pip install -U twine
@@ -109,7 +177,7 @@ jobs:
 
       - name: Build binary wheel
         run: |
-          pdm build --no-isolation -v
+          pdm build --no-isolation -v ${{ matrix.wheel-plat-name && format('--config-setting=--plat-name={0}', matrix.wheel-plat-name) || '' }}
 
       - name: Publish
         run: |
